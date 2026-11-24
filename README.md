@@ -52,7 +52,7 @@
 ## 🚀 Quick Start
 
 ### Running the Standalone Executable
-1. Download **`solstice.exe`** from the [Latest Release](https://github.com/kelvinsyahputra25-cyber/Solstice-sys/releases).
+1. Download **`solstice.exe`** from the [Latest Release](https://github.com/Caly-sys/Solstice-sys/releases).
 2. Double-click `solstice.exe` to launch. No dependencies, runtimes, or command prompts required.
 
 ---
@@ -107,7 +107,7 @@ Solstice Architecture
 ### Compile Release Binary
 ```bash
 # Clone the repository
-git clone https://github.com/kelvinsyahputra25-cyber/Solstice-sys.git
+git clone https://github.com/Caly-sys/Solstice-sys.git
 cd Solstice-sys
 
 # Build optimized release binary

@@ -54,5 +54,5 @@ Solstice is made possible by open-source libraries and services:
 
 ## ⚖️ License
 
-Copyright (c) 2026 Kelvin Syahputra.
+Copyright (c) 2026 Caly-sys.
 Licensed under the [MIT License](https://opensource.org/licenses/MIT).
