@@ -1,0 +1,1359 @@
+//! Solstice Dense Cover-First Desktop Manga Library View
+//!
+//! Inspired by MangaYouKnow, styled in Solstice dark celestial purple theme.
+//! Features:
+//! - Floating Centered Top Stats/Filter Bar (Total count, Favorites, Chapters, To Read switch, Refresh)
+//! - Responsive Poster Grid with 2:3 aspect ratio cover cards & 10px-12px uniform spacing
+//! - Floating Bottom Pagination Bar
+//! - Series grouping with cover art & chapter list detail view
+
+use std::path::{Path, PathBuf};
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input, Image, Space,
+};
+use iced::{Alignment, Background, Border, ContentFit, Element, Length, Point, Task};
+
+use crate::db::{Database, DbChapter, SeriesWithChapters};
+use crate::formats;
+use crate::types::{BookFormat, BookMetadata};
+use crate::ui::components::context_menu::{
+    view_context_menu_overlay, view_delete_confirmation_modal, ContextMenuAction,
+    ContextMenuState, ContextMenuTarget, PendingDelete,
+};
+use crate::ui::components::manga_card::{self, CardMessage};
+use crate::ui::icons;
+use crate::ui::theme;
+
+// ============================================================================
+// 1. SORT CRITERIA
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    Recent,
+    Title,
+    Progress,
+    Format,
+}
+
+impl LibrarySort {
+    pub const ALL: [LibrarySort; 4] = [
+        LibrarySort::Recent,
+        LibrarySort::Title,
+        LibrarySort::Progress,
+        LibrarySort::Format,
+    ];
+}
+
+impl std::fmt::Display for LibrarySort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LibrarySort::Recent => write!(f, "Recent"),
+            LibrarySort::Title => write!(f, "Title"),
+            LibrarySort::Progress => write!(f, "Progress"),
+            LibrarySort::Format => write!(f, "Format"),
+        }
+    }
+}
+
+// ============================================================================
+// 2. LIBRARY MESSAGES
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum LibraryMessage {
+    SearchChanged(String),
+    SortChanged(LibrarySort),
+    BookClicked(i64),
+    SeriesSelected(i64),
+    BackToSeriesGrid,
+    ReadDbChapter(DbChapter),
+    ToggleSeriesFavorite(i64),
+    ToggleToReadOnly,
+    PrevPage,
+    NextPage,
+    GoToPage(usize),
+    CardAction(CardMessage),
+    AddFolderClicked,
+    OpenFileClicked,
+    DirectoryScanned(Vec<BookMetadata>),
+    RefreshLibrary,
+    FolderSelected(Option<PathBuf>),
+    FileSelected(Option<PathBuf>),
+    CursorMoved(Point),
+    ShowSeriesContextMenu(i64),
+    ShowChapterContextMenu(DbChapter),
+    OpenContextMenu(ContextMenuTarget),
+    ContextMenuAction(ContextMenuAction),
+    DismissContextMenu,
+    RequestDeleteSeries(i64),
+    RequestDeleteChapter(DbChapter),
+    ConfirmDelete,
+    CancelDelete,
+}
+
+// ============================================================================
+// 3. LIBRARY STATE
+// ============================================================================
+
+pub struct Library {
+    pub books: Vec<BookMetadata>,
+    pub series_list: Vec<SeriesWithChapters>,
+    pub active_series_detail: Option<i64>,
+    pub search_query: String,
+    pub sort_by: LibrarySort,
+    pub is_scanning: bool,
+    pub selected_book: Option<i64>,
+    pub hovered_book: Option<i64>,
+    pub to_read_only: bool,
+    pub current_page: usize,
+    pub page_size: usize,
+    pub db: Option<Database>,
+    pub cursor_position: Point,
+    pub active_context_menu: Option<ContextMenuState>,
+    pub pending_delete: Option<PendingDelete>,
+    pub window_size: iced::Size,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Library {
+    pub fn new(db: Option<Database>) -> Self {
+        let (books, series_list) = if let Some(ref database) = db {
+            (
+                database.list_books(None).unwrap_or_default(),
+                database.list_series(None).unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Self {
+            books,
+            series_list,
+            active_series_detail: None,
+            search_query: String::new(),
+            sort_by: LibrarySort::Recent,
+            is_scanning: false,
+            selected_book: None,
+            hovered_book: None,
+            to_read_only: false,
+            current_page: 0,
+            page_size: 24,
+            db,
+            cursor_position: Point::ORIGIN,
+            active_context_menu: None,
+            pending_delete: None,
+            window_size: iced::Size::new(1320.0, 860.0),
+        }
+    }
+
+    pub fn with_db(mut self, db: Database) -> Self {
+        if let Ok(books) = db.list_books(None) {
+            self.books = books;
+        }
+        if let Ok(series) = db.list_series(None) {
+            self.series_list = series;
+        }
+        self.db = Some(db);
+        self
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(ref db) = self.db {
+            if let Ok(books) = db.list_books(None) {
+                self.books = books;
+            }
+            if let Ok(series) = db.list_series(None) {
+                self.series_list = series;
+            }
+        }
+    }
+
+    /// Returns filtered and sorted books based on search query, filter switch, and sort order.
+    pub fn filtered_books(&self) -> Vec<&BookMetadata> {
+        let mut list: Vec<&BookMetadata> = self
+            .books
+            .iter()
+            .filter(|b| {
+                if self.to_read_only && b.progress_percent >= 1.0 {
+                    return false;
+                }
+                if self.search_query.trim().is_empty() {
+                    true
+                } else {
+                    let q = self.search_query.trim().to_lowercase();
+                    b.title.to_lowercase().contains(&q)
+                        || b.path.to_string_lossy().to_lowercase().contains(&q)
+                }
+            })
+            .collect();
+
+        match self.sort_by {
+            LibrarySort::Recent => list.sort_by_key(|b| std::cmp::Reverse(b.updated_at)),
+            LibrarySort::Title => list.sort_by_key(|a| a.title.to_lowercase()),
+            LibrarySort::Progress => list.sort_by(|a, b| {
+                b.progress_percent
+                    .partial_cmp(&a.progress_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            LibrarySort::Format => list.sort_by_key(|b| b.format.as_str()),
+        }
+
+        list
+    }
+
+    /// Returns filtered and sorted series based on search query, filter switch, and sort order.
+    pub fn filtered_series(&self) -> Vec<&SeriesWithChapters> {
+        let mut list: Vec<&SeriesWithChapters> = self
+            .series_list
+            .iter()
+            .filter(|s| {
+                if self.to_read_only && !s.chapters.is_empty() && s.chapters.iter().all(|c| c.is_read) {
+                    return false;
+                }
+                if self.search_query.trim().is_empty() {
+                    true
+                } else {
+                    let q = self.search_query.trim().to_lowercase();
+                    s.series.title.to_lowercase().contains(&q)
+                }
+            })
+            .collect();
+
+        match self.sort_by {
+            LibrarySort::Recent => list.sort_by_key(|s| std::cmp::Reverse(s.series.updated_at)),
+            LibrarySort::Title => list.sort_by_key(|s| s.series.title.to_lowercase()),
+            LibrarySort::Progress => list.sort_by(|a, b| {
+                let a_read = a.chapters.iter().filter(|c| c.is_read).count();
+                let b_read = b.chapters.iter().filter(|c| c.is_read).count();
+                b_read.cmp(&a_read)
+            }),
+            LibrarySort::Format => {}
+        }
+
+        list
+    }
+
+    // ========================================================================
+    // UPDATE LOGIC
+    // ========================================================================
+
+    pub fn update(&mut self, message: LibraryMessage) -> Task<LibraryMessage> {
+        match message {
+            LibraryMessage::SearchChanged(q) => {
+                self.search_query = q;
+                self.current_page = 0;
+                Task::none()
+            }
+            LibraryMessage::SortChanged(s) => {
+                self.sort_by = s;
+                self.current_page = 0;
+                Task::none()
+            }
+            LibraryMessage::ToggleToReadOnly => {
+                self.to_read_only = !self.to_read_only;
+                self.current_page = 0;
+                Task::none()
+            }
+            LibraryMessage::PrevPage => {
+                if self.current_page > 0 {
+                    self.current_page -= 1;
+                }
+                Task::none()
+            }
+            LibraryMessage::NextPage => {
+                let total = self.total_pages();
+                if self.current_page + 1 < total {
+                    self.current_page += 1;
+                }
+                Task::none()
+            }
+            LibraryMessage::GoToPage(p) => {
+                let total = self.total_pages();
+                if p < total {
+                    self.current_page = p;
+                }
+                Task::none()
+            }
+            LibraryMessage::BookClicked(id) => {
+                self.selected_book = Some(id);
+                Task::none()
+            }
+            LibraryMessage::SeriesSelected(id) => {
+                self.active_series_detail = Some(id);
+                Task::none()
+            }
+            LibraryMessage::BackToSeriesGrid => {
+                self.active_series_detail = None;
+                Task::none()
+            }
+            LibraryMessage::ReadDbChapter(_) => {
+                // Handled by main application router
+                Task::none()
+            }
+            LibraryMessage::ToggleSeriesFavorite(id) => {
+                if let Some(ref db) = self.db {
+                    let _ = db.toggle_series_favorite(id);
+                    self.refresh();
+                }
+                Task::none()
+            }
+            LibraryMessage::CardAction(card_msg) => {
+                match card_msg {
+                    CardMessage::OpenBook(id) | CardMessage::ReadNow(id) => {
+                        self.selected_book = Some(id);
+                    }
+                    CardMessage::MarkRead(id) => {
+                        if let Some(ref db) = self.db {
+                            if let Ok(Some(b)) = db.get_book(id) {
+                                let total = b.total_pages.max(1);
+                                let _ = db.update_progress(id, total, total);
+                                self.refresh();
+                            }
+                        }
+                    }
+                    CardMessage::ToggleFavorite(id) => {
+                        if let Some(ref db) = self.db {
+                            let _ = db.toggle_favorite(id);
+                            self.refresh();
+                        }
+                    }
+                    CardMessage::OpenDetails(id) => {
+                        self.selected_book = Some(id);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            LibraryMessage::AddFolderClicked => {
+                self.is_scanning = true;
+                let db_clone = self.db.clone();
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title("Select Manga / Comic Folder")
+                            .pick_folder()
+                            .await;
+
+                        if let Some(folder) = handle {
+                            let folder_path = folder.path().to_path_buf();
+                            tokio::task::spawn_blocking(move || {
+                                scan_and_persist_directory(&folder_path, db_clone)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    LibraryMessage::DirectoryScanned,
+                )
+            }
+            LibraryMessage::OpenFileClicked => Task::perform(
+                async {
+                    let handle = rfd::AsyncFileDialog::new()
+                        .set_title("Open Manga or Comic Book")
+                        .add_filter("Manga & E-Books", &["cbz", "cbr", "epub", "pdf", "zip"])
+                        .pick_file()
+                        .await;
+                    handle.map(|h| h.path().to_path_buf())
+                },
+                LibraryMessage::FileSelected,
+            ),
+            LibraryMessage::FileSelected(Some(path)) => {
+                if let Some(format) = BookFormat::from_path(&path) {
+                    let mut meta = BookMetadata::new(path, format);
+                    if let Some(ref db) = self.db {
+                        if let Ok(id) = db.insert_or_update_book(&meta) {
+                            meta.id = Some(id);
+                            self.selected_book = Some(id);
+                            self.refresh();
+                            return Task::none();
+                        }
+                    }
+
+                    let fallback_id = meta.id.unwrap_or_else(|| (self.books.len() + 1) as i64);
+                    meta.id = Some(fallback_id);
+                    self.selected_book = Some(fallback_id);
+                    self.books.push(meta);
+                }
+                Task::none()
+            }
+            LibraryMessage::FileSelected(None) => Task::none(),
+            LibraryMessage::DirectoryScanned(_books) => {
+                self.is_scanning = false;
+                self.refresh();
+                Task::none()
+            }
+            LibraryMessage::RefreshLibrary => {
+                self.refresh();
+                Task::none()
+            }
+            LibraryMessage::FolderSelected(_) => Task::none(),
+            LibraryMessage::CursorMoved(point) => {
+                self.cursor_position = point;
+                Task::none()
+            }
+            LibraryMessage::OpenContextMenu(target) => {
+                self.active_context_menu = Some(ContextMenuState {
+                    target,
+                    position: self.cursor_position,
+                });
+                Task::none()
+            }
+            LibraryMessage::ShowSeriesContextMenu(s_id) => {
+                if let Some(series) = self.series_list.iter().find(|s| s.series.id == Some(s_id)) {
+                    let folder_path = series.chapters.first().and_then(|c| c.file_path.parent().map(Path::to_path_buf));
+                    let target = ContextMenuTarget::Series {
+                        series_id: s_id,
+                        title: series.series.title.clone(),
+                        is_favorite: series.series.is_favorite,
+                        folder_path,
+                    };
+                    self.active_context_menu = Some(ContextMenuState {
+                        target,
+                        position: self.cursor_position,
+                    });
+                }
+                Task::none()
+            }
+            LibraryMessage::ShowChapterContextMenu(ch) => {
+                let series_title = self.series_list
+                    .iter()
+                    .find(|s| s.series.id == Some(ch.series_id))
+                    .map(|s| s.series.title.clone())
+                    .unwrap_or_else(|| "Series".to_string());
+
+                let target = ContextMenuTarget::Chapter {
+                    chapter: ch,
+                    series_title,
+                };
+                self.active_context_menu = Some(ContextMenuState {
+                    target,
+                    position: self.cursor_position,
+                });
+                Task::none()
+            }
+            LibraryMessage::DismissContextMenu => {
+                self.active_context_menu = None;
+                Task::none()
+            }
+            LibraryMessage::RequestDeleteSeries(s_id) => {
+                self.active_context_menu = None;
+                if let Some(series) = self.series_list.iter().find(|s| s.series.id == Some(s_id)) {
+                    self.pending_delete = Some(PendingDelete::SeriesFromDisk {
+                        series_id: s_id,
+                        title: series.series.title.clone(),
+                    });
+                }
+                Task::none()
+            }
+            LibraryMessage::RequestDeleteChapter(ch) => {
+                self.active_context_menu = None;
+                let ch_title = if ch.chapter_number > 0.0 {
+                    format!("Chapter {}", ch.chapter_number)
+                } else {
+                    ch.title.clone()
+                };
+                self.pending_delete = Some(PendingDelete::Chapter {
+                    chapter_id: ch.id.unwrap_or(0),
+                    title: ch_title,
+                    file_path: ch.file_path.clone(),
+                });
+                Task::none()
+            }
+            LibraryMessage::CancelDelete => {
+                self.pending_delete = None;
+                Task::none()
+            }
+            LibraryMessage::ConfirmDelete => {
+                if let Some(pending) = self.pending_delete.take() {
+                    match pending {
+                        PendingDelete::SeriesFromDisk { series_id, title: _ } => {
+                            if let Some(ref db) = self.db {
+                                if let Ok(chapters) = db.get_series_chapters(series_id) {
+                                    let mut series_dir: Option<PathBuf> = None;
+                                    for ch in &chapters {
+                                        if series_dir.is_none() {
+                                            series_dir = ch.file_path.parent().map(Path::to_path_buf);
+                                        }
+                                        let _ = std::fs::remove_file(&ch.file_path);
+                                    }
+                                    if let Some(dir) = series_dir {
+                                        let local_cover = dir.join("cover.jpg");
+                                        let _ = std::fs::remove_file(local_cover);
+                                        if dir.exists() {
+                                            let _ = std::fs::remove_dir(&dir);
+                                        }
+                                    }
+                                    let cover_png = db.covers_dir().join(format!("{series_id}.png"));
+                                    let cover_jpg = db.covers_dir().join(format!("{series_id}.jpg"));
+                                    let _ = std::fs::remove_file(cover_png);
+                                    let _ = std::fs::remove_file(cover_jpg);
+
+                                    let _ = db.remove_series(series_id);
+                                }
+                            }
+                            if self.active_series_detail == Some(series_id) {
+                                self.active_series_detail = None;
+                            }
+                            self.refresh();
+                        }
+                        PendingDelete::Chapter { chapter_id, title: _, file_path } => {
+                            let _ = std::fs::remove_file(&file_path);
+                            if let Some(ref db) = self.db {
+                                if let Ok(Some(s_id)) = db.delete_chapter(chapter_id) {
+                                    if self.active_series_detail == Some(s_id) {
+                                        self.active_series_detail = None;
+                                    }
+                                }
+                            }
+                            self.refresh();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            LibraryMessage::ContextMenuAction(action) => {
+                self.active_context_menu = None;
+                match action {
+                    ContextMenuAction::OpenSeries(s_id) => {
+                        self.active_series_detail = Some(s_id);
+                        Task::none()
+                    }
+                    ContextMenuAction::ToggleFavorite(s_id) => {
+                        if let Some(ref db) = self.db {
+                            let _ = db.toggle_series_favorite(s_id);
+                            self.refresh();
+                        }
+                        Task::none()
+                    }
+                    ContextMenuAction::OpenFolderInExplorer(folder_path) => {
+                        if folder_path.exists() {
+                            #[cfg(target_os = "windows")]
+                            {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(&folder_path)
+                                    .spawn();
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = std::process::Command::new("open")
+                                    .arg(&folder_path)
+                                    .spawn();
+                            }
+                            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                            {
+                                let _ = std::process::Command::new("xdg-open")
+                                    .arg(&folder_path)
+                                    .spawn();
+                            }
+                        }
+                        Task::none()
+                    }
+                    ContextMenuAction::RemoveSeriesFromDb(s_id) => {
+                        if let Some(ref db) = self.db {
+                            let _ = db.remove_series(s_id);
+                            if self.active_series_detail == Some(s_id) {
+                                self.active_series_detail = None;
+                            }
+                            self.refresh();
+                        }
+                        Task::none()
+                    }
+                    ContextMenuAction::RequestDeleteSeriesFromDisk { series_id, title } => {
+                        self.pending_delete = Some(PendingDelete::SeriesFromDisk { series_id, title });
+                        Task::none()
+                    }
+                    ContextMenuAction::ReadChapter(ch) => {
+                        Task::done(LibraryMessage::ReadDbChapter(ch))
+                    }
+                    ContextMenuAction::ToggleChapterRead { chapter_id, current_read } => {
+                        if let Some(ref db) = self.db {
+                            let _ = db.mark_chapter_read(chapter_id, !current_read);
+                            self.refresh();
+                        }
+                        Task::none()
+                    }
+                    ContextMenuAction::RequestDeleteChapter { chapter_id, title, file_path } => {
+                        self.pending_delete = Some(PendingDelete::Chapter { chapter_id, title, file_path });
+                        Task::none()
+                    }
+                }
+            }
+        }
+    }
+
+    fn total_pages(&self) -> usize {
+        let total_items = if !self.series_list.is_empty() {
+            self.filtered_series().len()
+        } else {
+            self.filtered_books().len()
+        };
+        if total_items == 0 {
+            1
+        } else {
+            total_items.div_ceil(self.page_size)
+        }
+    }
+
+    // ========================================================================
+    // VIEW RENDERING
+    // ========================================================================
+
+    pub fn view(&self) -> Element<'_, LibraryMessage> {
+        let base_view = if let Some(series_id) = self.active_series_detail {
+            if let Some(series) = self.series_list.iter().find(|s| s.series.id == Some(series_id)) {
+                self.render_series_detail_view(series)
+            } else {
+                self.render_grid_view()
+            }
+        } else {
+            self.render_grid_view()
+        };
+
+        let mut layers = vec![base_view];
+
+        if let Some(ref context_menu) = self.active_context_menu {
+            let viewport_size = iced::Size::new(
+                (self.window_size.width - crate::ui::shell::SHELL_RAIL_WIDTH).max(400.0),
+                (self.window_size.height - crate::ui::shell::SHELL_TOP_BAR_HEIGHT).max(300.0),
+            );
+            layers.push(view_context_menu_overlay(
+                context_menu,
+                viewport_size,
+                LibraryMessage::ContextMenuAction,
+                LibraryMessage::DismissContextMenu,
+            ));
+        }
+
+        if let Some(ref pending) = self.pending_delete {
+            let (title, message) = match pending {
+                PendingDelete::SeriesFromDisk { title, .. } => (
+                    "Delete Series from Disk?",
+                    format!(
+                        "Are you sure you want to permanently delete \"{}\" and all its downloaded chapters from disk? This cannot be undone.",
+                        title
+                    ),
+                ),
+                PendingDelete::Chapter { title, .. } => (
+                    "Delete Chapter?",
+                    format!(
+                        "Are you sure you want to permanently delete \"{}\" from disk? This cannot be undone.",
+                        title
+                    ),
+                ),
+            };
+
+            layers.push(view_delete_confirmation_modal(
+                title,
+                message,
+                LibraryMessage::ConfirmDelete,
+                LibraryMessage::CancelDelete,
+            ));
+        }
+
+        stack(layers).into()
+    }
+
+    /// Renders the main library poster grid view.
+    fn render_grid_view(&self) -> Element<'_, LibraryMessage> {
+        let stats_bar = self.render_floating_stats_bar();
+        let use_series = !self.series_list.is_empty();
+        let total_pages = self.total_pages();
+
+        let content: Element<'_, LibraryMessage> = if use_series {
+            let filtered = self.filtered_series();
+            if filtered.is_empty() {
+                render_empty_state(!self.search_query.trim().is_empty(), &self.search_query)
+            } else {
+                let start = self.current_page * self.page_size;
+                let page_items = filtered
+                    .into_iter()
+                    .skip(start)
+                    .take(self.page_size);
+
+                let mut grid = row![].spacing(12);
+                for series in page_items {
+                    let s_id = series.series.id.unwrap_or(0);
+                    let is_hovered = self.hovered_book == Some(s_id);
+                    let card = manga_card::view_series_card_with_delete(
+                        series,
+                        is_hovered,
+                        LibraryMessage::SeriesSelected(s_id),
+                        Some(LibraryMessage::RequestDeleteSeries(s_id)),
+                    );
+                    let interactive_card = mouse_area(card)
+                        .on_right_press(LibraryMessage::ShowSeriesContextMenu(s_id));
+                    grid = grid.push(interactive_card);
+                }
+
+                container(grid.wrap())
+                    .width(Length::Fill)
+                    .padding([12, 16])
+                    .into()
+            }
+        } else {
+            let filtered = self.filtered_books();
+            if filtered.is_empty() {
+                render_empty_state(!self.search_query.trim().is_empty(), &self.search_query)
+            } else {
+                let start = self.current_page * self.page_size;
+                let page_items = filtered
+                    .into_iter()
+                    .skip(start)
+                    .take(self.page_size);
+
+                let mut grid = row![].spacing(12);
+                for book in page_items {
+                    let is_hovered = self.hovered_book == book.id;
+                    let card = manga_card::view_local_card(
+                        book,
+                        is_hovered,
+                        LibraryMessage::CardAction,
+                    );
+                    grid = grid.push(card);
+                }
+
+                container(grid.wrap())
+                    .width(Length::Fill)
+                    .padding([12, 16])
+                    .into()
+            }
+        };
+
+        let pagination_bar = self.render_pagination_bar(total_pages);
+
+        let mut body = column![
+            Space::with_height(Length::Fixed(8.0)),
+            container(stats_bar).center_x(Length::Fill),
+            Space::with_height(Length::Fixed(8.0)),
+        ];
+
+        if self.is_scanning {
+            let scanning_banner = container(
+                row![
+                    icons::icon_sparkles(15.0),
+                    text("Scanning and indexing local library...")
+                        .size(13)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::surface_container)
+            .padding([8, 16]);
+
+            body = body.push(container(scanning_banner).center_x(Length::Fill));
+        }
+
+        body = body.push(
+            scrollable(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::celestial_scrollable),
+        );
+
+        if total_pages > 1 {
+            body = body.push(
+                container(pagination_bar)
+                    .center_x(Length::Fill)
+                    .padding([8, 16]),
+            );
+        }
+
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::deep_container)
+            .into()
+    }
+
+    /// Renders detailed view for a single series and its chapter list
+    fn render_series_detail_view<'a>(&'a self, series: &'a SeriesWithChapters) -> Element<'a, LibraryMessage> {
+        let back_btn = button(
+            row![
+                icons::icon_arrow_left_colored(14.0, theme::ICON_LAVENDER),
+                text("Back to Library").size(12).color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .style(theme::ghost_button)
+        .padding([6, 12])
+        .on_press(LibraryMessage::BackToSeriesGrid);
+
+        let cover_view: Element<'a, LibraryMessage> = if let Some(ref path) = series.series.cover_path {
+            Image::new(iced::widget::image::Handle::from_path(path))
+                .content_fit(ContentFit::Cover)
+                .width(Length::Fixed(140.0))
+                .height(Length::Fixed(210.0))
+                .into()
+        } else {
+            container(
+                column![
+                    icons::icon_sparkles_colored(32.0, theme::ICON_INACTIVE),
+                    Space::with_height(Length::Fixed(6.0)),
+                    text("Series").size(12).color(theme::TEXT_MUTED),
+                ]
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fixed(140.0))
+            .height(Length::Fixed(210.0))
+            .center_x(Length::Fixed(140.0))
+            .center_y(Length::Fixed(210.0))
+            .style(|_t| container::Style {
+                background: Some(Background::Color(theme::BG_CARD)),
+                border: Border {
+                    color: theme::BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: iced::border::Radius::from(theme::RADIUS_CARD),
+                },
+                text_color: Some(theme::TEXT_MUTED),
+                shadow: iced::Shadow::default(),
+            })
+            .into()
+        };
+
+        let cover_box = container(cover_view)
+            .style(|_t| container::Style {
+                border: Border {
+                    color: theme::BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: iced::border::Radius::from(theme::RADIUS_CARD),
+                },
+                ..container::Style::default()
+            });
+
+        let s_id = series.series.id.unwrap_or(0);
+        let fav_btn = button(
+            row![
+                icons::icon_heart_colored(
+                    14.0,
+                    if series.series.is_favorite {
+                        theme::ACCENT_LAVENDER
+                    } else {
+                        theme::ICON_INACTIVE
+                    },
+                ),
+                text(if series.series.is_favorite {
+                    "Favorited"
+                } else {
+                    "Favorite"
+                })
+                .size(12)
+                .color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .style(if series.series.is_favorite {
+            theme::active_tab_button
+        } else {
+            theme::ghost_button
+        })
+        .padding([6, 12])
+        .on_press(LibraryMessage::ToggleSeriesFavorite(s_id));
+
+        let hero_details = column![
+            text(&series.series.title)
+                .size(22)
+                .color(theme::TEXT_PRIMARY),
+            Space::with_height(Length::Fixed(4.0)),
+            row![
+                container(
+                    text(format!("{} Chapters", series.chapters.len()))
+                        .size(11)
+                        .color(iced::Color::WHITE),
+                )
+                .padding([3, 8])
+                .style(|_t| container::Style {
+                    background: Some(Background::Color(theme::ACCENT_PURPLE)),
+                    border: Border {
+                        color: theme::BORDER_VIOLET_BRIGHT,
+                        width: 1.0,
+                        radius: iced::border::Radius::from(theme::RADIUS_BADGE),
+                    },
+                    text_color: Some(iced::Color::WHITE),
+                    shadow: iced::Shadow::default(),
+                }),
+                Space::with_width(Length::Fixed(12.0)),
+                fav_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        let hero_card = container(
+            row![cover_box, Space::with_width(Length::Fixed(20.0)), hero_details,]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding(16)
+        .style(theme::card_container);
+
+        let mut chapters_col = column![
+            text("Downloaded Chapters")
+                .size(16)
+                .color(theme::TEXT_PRIMARY),
+            Space::with_height(Length::Fixed(8.0)),
+        ]
+        .spacing(6);
+
+        if series.chapters.is_empty() {
+            chapters_col = chapters_col.push(
+                container(
+                    text("No downloaded chapters in this series yet")
+                        .size(13)
+                        .color(theme::TEXT_MUTED),
+                )
+                .padding(20)
+                .center_x(Length::Fill),
+            );
+        } else {
+            for ch in &series.chapters {
+                let status_label = if ch.is_read {
+                    text("Completed").size(11).color(theme::ACCENT_LAVENDER)
+                } else if ch.current_page > 0 {
+                    text(format!("Page {} / {}", ch.current_page + 1, ch.page_count))
+                        .size(11)
+                        .color(theme::TEXT_MUTED)
+                } else {
+                    text(format!("{} pages", ch.page_count))
+                        .size(11)
+                        .color(theme::TEXT_MUTED)
+                };
+
+                let ch_label = if ch.chapter_number > 0.0 {
+                    format!("Chapter {}", ch.chapter_number)
+                } else {
+                    ch.title.clone()
+                };
+
+                let ch_row = container(
+                    row![
+                        icons::icon_file_colored(14.0, theme::TEXT_MUTED),
+                        column![
+                            text(ch_label).size(13).color(theme::TEXT_PRIMARY),
+                            if !ch.title.is_empty() && ch.chapter_number > 0.0 {
+                                text(&ch.title).size(11).color(theme::TEXT_MUTED)
+                            } else {
+                                text("").size(0)
+                            },
+                        ]
+                        .spacing(2),
+                        Space::with_width(Length::Fill),
+                        status_label,
+                        Space::with_width(Length::Fixed(16.0)),
+                        button(
+                            row![
+                                icons::icon_book_colored(13.0, iced::Color::WHITE),
+                                text("Read").size(12).color(iced::Color::WHITE),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .style(theme::primary_button)
+                        .padding([6, 14])
+                        .on_press(LibraryMessage::ReadDbChapter(ch.clone())),
+                        Space::with_width(Length::Fixed(8.0)),
+                        button(icons::icon_trash_2_colored(13.0, theme::ACCENT_DANGER))
+                            .style(theme::ghost_button)
+                            .padding([6, 8])
+                            .on_press(LibraryMessage::RequestDeleteChapter(ch.clone())),
+                    ]
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .padding([10, 14])
+                .style(theme::card_container);
+
+                let interactive_ch_row = mouse_area(ch_row)
+                    .on_right_press(LibraryMessage::ShowChapterContextMenu(ch.clone()));
+
+                chapters_col = chapters_col.push(interactive_ch_row);
+            }
+        }
+
+        let body = column![
+            back_btn,
+            Space::with_height(Length::Fixed(8.0)),
+            hero_card,
+            Space::with_height(Length::Fixed(16.0)),
+            chapters_col,
+        ]
+        .spacing(8)
+        .padding([12, 24]);
+
+        container(
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::celestial_scrollable),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::deep_container)
+        .into()
+    }
+
+    /// Floating Centered Top Stats/Filter Bar
+    fn render_floating_stats_bar(&self) -> Element<'_, LibraryMessage> {
+        let total_count = if !self.series_list.is_empty() {
+            self.series_list.len()
+        } else {
+            self.books.len()
+        };
+        let favorites_count = if !self.series_list.is_empty() {
+            self.series_list.iter().filter(|s| s.series.is_favorite).count()
+        } else {
+            self.books.iter().filter(|b| b.is_favorite).count()
+        };
+        let total_chapters: usize = if !self.series_list.is_empty() {
+            self.series_list.iter().map(|s| s.chapters.len()).sum()
+        } else {
+            self.books.len()
+        };
+
+        let search_input = text_input("Search library...", &self.search_query)
+            .on_input(LibraryMessage::SearchChanged)
+            .style(theme::celestial_input)
+            .width(Length::Fixed(200.0))
+            .padding([4, 8]);
+
+        let bar_content = row![
+            icons::icon_library_colored(15.0, theme::ICON_LAVENDER),
+            text(format!("{} Titles", total_count))
+                .size(12)
+                .color(theme::TEXT_PRIMARY),
+            text("•").size(12).color(theme::BORDER_SUBTLE),
+            icons::icon_heart_colored(13.0, theme::ACCENT_LAVENDER),
+            text(format!("{} Favorites", favorites_count))
+                .size(12)
+                .color(theme::ACCENT_LAVENDER),
+            text("•").size(12).color(theme::BORDER_SUBTLE),
+            icons::icon_book_colored(13.0, theme::TEXT_MUTED),
+            text(format!("{} Chapters", total_chapters))
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            Space::with_width(Length::Fixed(12.0)),
+            search_input,
+            Space::with_width(Length::Fixed(8.0)),
+            button(
+                row![
+                    icons::icon_check_colored(12.0, if self.to_read_only { iced::Color::WHITE } else { theme::ICON_INACTIVE }),
+                    text(if self.to_read_only { "To Read: ON" } else { "To Read" })
+                        .size(11)
+                        .color(if self.to_read_only { iced::Color::WHITE } else { theme::TEXT_SECONDARY }),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .style(if self.to_read_only {
+                theme::active_tab_button
+            } else {
+                theme::ghost_button
+            })
+            .padding(iced::Padding {
+                top: 4.0,
+                bottom: 4.0,
+                left: 8.0,
+                right: 8.0,
+            })
+            .on_press(LibraryMessage::ToggleToReadOnly),
+            button(icons::icon_refresh_colored(14.0, theme::ICON_INACTIVE))
+                .style(theme::ghost_button)
+                .padding(4)
+                .on_press(LibraryMessage::RefreshLibrary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(bar_content)
+            .padding(iced::Padding {
+                top: 6.0,
+                bottom: 6.0,
+                left: 14.0,
+                right: 14.0,
+            })
+            .style(theme::stats_filter_bar_container)
+            .into()
+    }
+
+    /// Floating Bottom Pagination Bar
+    fn render_pagination_bar(&self, total_pages: usize) -> Element<'_, LibraryMessage> {
+        let prev_btn = button(
+            row![
+                icons::icon_chevron_left(13.0),
+                text("Previous").size(11),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .style(theme::celestial_button)
+        .padding(iced::Padding {
+            top: 4.0,
+            bottom: 4.0,
+            left: 10.0,
+            right: 10.0,
+        });
+
+        let prev_btn = if self.current_page > 0 {
+            prev_btn.on_press(LibraryMessage::PrevPage)
+        } else {
+            prev_btn
+        };
+
+        let next_btn = button(
+            row![
+                text("Next").size(11),
+                icons::icon_chevron_right(13.0),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .style(theme::celestial_button)
+        .padding(iced::Padding {
+            top: 4.0,
+            bottom: 4.0,
+            left: 10.0,
+            right: 10.0,
+        });
+
+        let next_btn = if self.current_page + 1 < total_pages {
+            next_btn.on_press(LibraryMessage::NextPage)
+        } else {
+            next_btn
+        };
+
+        let page_info = text(format!(
+            "Page {} of {}",
+            self.current_page + 1,
+            total_pages
+        ))
+        .size(12)
+        .color(theme::TEXT_SECONDARY);
+
+        let bar = row![prev_btn, page_info, next_btn]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+        container(bar)
+            .padding(iced::Padding {
+                top: 4.0,
+                bottom: 4.0,
+                left: 12.0,
+                right: 12.0,
+            })
+            .style(theme::stats_filter_bar_container)
+            .into()
+    }
+}
+
+/// Renders empty state when no books exist or search matches nothing
+fn render_empty_state<'a>(is_search: bool, query: &str) -> Element<'a, LibraryMessage> {
+    let (icon, headline, sub) = if is_search {
+        (
+            icons::icon_search(36.0),
+            format!("No titles match \"{}\"", query),
+            "Check spelling or try a different keyword".to_string(),
+        )
+    } else {
+        (
+            icons::icon_sparkles(40.0),
+            "Your Solstice Library is Empty".to_string(),
+            "Add a folder of manga or comic files (.cbz, .epub) to begin".to_string(),
+        )
+    };
+
+    let card = column![
+        icon,
+        Space::with_height(Length::Fixed(8.0)),
+        text(headline)
+            .size(16)
+            .color(theme::TEXT_PRIMARY),
+        Space::with_height(Length::Fixed(4.0)),
+        text(sub)
+            .size(12)
+            .color(theme::TEXT_MUTED),
+        Space::with_height(Length::Fixed(16.0)),
+        row![
+            button(
+                row![
+                    icons::icon_folder_colored(14.0, iced::Color::WHITE),
+                    text("Add Folder").size(12).color(iced::Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::primary_button)
+            .padding([8, 16])
+            .on_press(LibraryMessage::AddFolderClicked),
+            button(
+                row![
+                    icons::icon_book_colored(14.0, theme::ICON_INACTIVE),
+                    text("Open File").size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::celestial_button)
+            .padding([8, 16])
+            .on_press(LibraryMessage::OpenFileClicked),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center);
+
+    container(card)
+        .center_x(Length::Fill)
+        .padding([60, 20])
+        .into()
+}
+
+/// Helper to extract series name and chapter number from filename or directory
+pub fn parse_series_and_chapter(file_path: &Path) -> (String, f64, String) {
+    let parent_dir = file_path.parent();
+    let parent_name = parent_dir
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim();
+
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+
+    let mut chapter_num = 1.0;
+    let mut series_name = if !parent_name.is_empty() && parent_name != "Downloads" && parent_name != "solstice" {
+        parent_name.to_string()
+    } else {
+        stem.to_string()
+    };
+
+    let stem_lower = stem.to_lowercase();
+    if let Some(pos) = stem_lower.find("ch.") {
+        let after = stem_lower[pos + 3..].trim();
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(num) = num_str.parse::<f64>() {
+            chapter_num = num;
+            if series_name == stem {
+                series_name = stem[..pos].trim().trim_end_matches('-').trim().to_string();
+            }
+        }
+    } else if let Some(pos) = stem_lower.find("chapter") {
+        let after = stem_lower[pos + 7..].trim();
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(num) = num_str.parse::<f64>() {
+            chapter_num = num;
+            if series_name == stem {
+                series_name = stem[..pos].trim().trim_end_matches('-').trim().to_string();
+            }
+        }
+    } else if let Some(pos) = stem_lower.rfind(" - ") {
+        let after = stem_lower[pos + 3..].trim();
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(num) = num_str.parse::<f64>() {
+            chapter_num = num;
+            if series_name == stem {
+                series_name = stem[..pos].trim().to_string();
+            }
+        }
+    }
+
+    if series_name.trim().is_empty() {
+        series_name = stem.to_string();
+    }
+
+    (series_name, chapter_num, stem.to_string())
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+/// Recursively scans directory for comic/manga archives
+pub fn scan_directory(dir: &Path) -> Vec<BookMetadata> {
+    let mut found = Vec::new();
+    for entry in walkdir::WalkDir::new(dir).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file() {
+            let path = entry.into_path();
+            if let Some(format) = BookFormat::from_path(&path) {
+                found.push(BookMetadata::new(path, format));
+            }
+        }
+    }
+    found
+}
+
+/// Scans directory and persists books and series into SQLite
+pub fn scan_and_persist_directory(dir: &Path, db: Option<Database>) -> Vec<BookMetadata> {
+    let mut scanned = scan_directory(dir);
+    if let Some(ref database) = db {
+        for book in &mut scanned {
+            if let Ok(id) = database.insert_or_update_book(book) {
+                book.id = Some(id);
+            }
+
+            // Group into series and chapters
+            let (series_title, chapter_num, ch_title) = parse_series_and_chapter(&book.path);
+
+            let mut cover_path: Option<PathBuf> = None;
+            if let Some(parent) = book.path.parent() {
+                let jpg = parent.join("cover.jpg");
+                let png = parent.join("cover.png");
+                if jpg.exists() {
+                    cover_path = Some(jpg);
+                } else if png.exists() {
+                    cover_path = Some(png);
+                }
+            }
+
+            if cover_path.is_none() {
+                if let Ok((container, _)) = formats::open_book(&book.path) {
+                    if let Ok(Some(bytes)) = container.load_cover_bytes() {
+                        let covers_dir = database.covers_dir();
+                        let fallback_cover = covers_dir.join(format!("{}.jpg", sanitize_filename(&series_title)));
+                        if !fallback_cover.exists() {
+                            let _ = std::fs::write(&fallback_cover, bytes);
+                        }
+                        if fallback_cover.exists() {
+                            cover_path = Some(fallback_cover);
+                        }
+                    }
+                }
+            }
+
+            if let Ok(s_id) = database.get_or_create_series(&series_title, None, cover_path.as_deref()) {
+                let db_ch = DbChapter {
+                    id: None,
+                    series_id: s_id,
+                    title: ch_title,
+                    chapter_number: chapter_num,
+                    file_path: book.path.clone(),
+                    page_count: book.total_pages,
+                    current_page: book.last_page,
+                    is_read: book.progress_percent >= 1.0,
+                };
+                let _ = database.insert_or_update_chapter(&db_ch);
+            }
+        }
+    }
+    scanned
+}

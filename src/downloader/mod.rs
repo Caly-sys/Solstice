@@ -1,0 +1,871 @@
+//! Solstice Chapter Downloader & CBZ Packer
+//!
+//! Mihon-style concurrent chapter downloader with automatic CBZ packaging,
+//! SQLite library indexing, and cover thumbnail caching.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
+
+use crate::db::Database;
+use crate::sources::SourceProvider;
+use crate::types::{BookFormat, BookMetadata, ChapterItem, DownloadStatus, DownloadTask};
+
+/// Concurrency limit for downloading page images within an active chapter.
+const MAX_CONCURRENT_PAGE_DOWNLOADS: usize = 4;
+
+/// Internal shared state of the Downloader.
+struct DownloaderInner {
+    db: Database,
+    download_dir: Mutex<PathBuf>,
+    tasks: Mutex<Vec<DownloadTask>>,
+    providers: Mutex<HashMap<String, Arc<dyn SourceProvider>>>,
+    notify: Notify,
+    client: reqwest::Client,
+}
+
+/// Mihon-style Chapter Downloader and CBZ Packer.
+#[derive(Clone)]
+pub struct Downloader {
+    inner: Arc<DownloaderInner>,
+}
+
+impl Downloader {
+    /// Creates a new `Downloader` and spawns its asynchronous worker task.
+    pub fn new(db: Database, download_dir: PathBuf) -> Self {
+        let client = reqwest::Client::builder()
+            .user_agent("Solstice/0.1 (github.com/solstice/reader)")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let inner = Arc::new(DownloaderInner {
+            db,
+            download_dir: Mutex::new(download_dir),
+            tasks: Mutex::new(Vec::new()),
+            providers: Mutex::new(HashMap::new()),
+            notify: Notify::new(),
+            client,
+        });
+
+        let downloader = Self {
+            inner: inner.clone(),
+        };
+
+        tokio::spawn(async move {
+            worker_loop(inner).await;
+        });
+
+        downloader
+    }
+
+    /// Enqueues a chapter for download.
+    /// If the task is already pending or downloading, this is a no-op.
+    /// If the task was previously paused or failed, its state is reset to `Pending`.
+    pub fn enqueue(
+        &self,
+        manga_id: &str,
+        manga_title: &str,
+        chapter: &ChapterItem,
+        provider: Arc<dyn SourceProvider>,
+    ) -> anyhow::Result<()> {
+        let mut tasks = self
+            .inner
+            .tasks
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Tasks lock poisoned: {e}"))?;
+        let mut providers = self
+            .inner
+            .providers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Providers lock poisoned: {e}"))?;
+
+        if let Some(existing) = tasks.iter_mut().find(|t| t.id == chapter.id) {
+            match existing.status {
+                DownloadStatus::Failed(_) | DownloadStatus::Paused => {
+                    existing.status = DownloadStatus::Pending;
+                    providers.insert(chapter.id.clone(), provider);
+                    self.inner.notify.notify_one();
+                }
+                DownloadStatus::Completed
+                | DownloadStatus::Pending
+                | DownloadStatus::Downloading { .. } => {
+                    // Already in queue or completed
+                }
+            }
+            return Ok(());
+        }
+
+        let task = DownloadTask {
+            id: chapter.id.clone(),
+            manga_id: manga_id.to_string(),
+            manga_title: manga_title.to_string(),
+            chapter_id: chapter.id.clone(),
+            chapter_number: chapter.chapter_number.clone(),
+            total_pages: 0,
+            downloaded_pages: 0,
+            status: DownloadStatus::Pending,
+        };
+
+        tasks.push(task);
+        providers.insert(chapter.id.clone(), provider);
+        drop(tasks);
+        drop(providers);
+
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    /// Pauses an active or queued download task.
+    pub fn pause(&self, task_id: &str) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+                match task.status {
+                    DownloadStatus::Pending | DownloadStatus::Downloading { .. } => {
+                        task.status = DownloadStatus::Paused;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Resumes a paused or failed download task.
+    pub fn resume(&self, task_id: &str) {
+        let should_notify = if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+                match task.status {
+                    DownloadStatus::Paused | DownloadStatus::Failed(_) => {
+                        task.status = DownloadStatus::Pending;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_notify {
+            self.inner.notify.notify_one();
+        }
+    }
+
+    /// Cancels and removes a download task from the queue.
+    pub fn cancel(&self, task_id: &str) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.retain(|t| t.id != task_id);
+        }
+        if let Ok(mut providers) = self.inner.providers.lock() {
+            providers.remove(task_id);
+        }
+    }
+
+    /// Returns a snapshot of all download tasks in queue order.
+    pub fn get_tasks(&self) -> Vec<DownloadTask> {
+        self.inner
+            .tasks
+            .lock()
+            .map(|tasks| tasks.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the current download directory.
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner
+            .download_dir
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_else(|_| PathBuf::from("./downloads"))
+    }
+
+    /// Sets a new download directory.
+    pub fn set_download_dir(&self, dir: PathBuf) {
+        if let Ok(mut d) = self.inner.download_dir.lock() {
+            *d = dir;
+        }
+    }
+
+    /// Returns the number of tasks actively downloading right now.
+    pub fn active_downloads_count(&self) -> usize {
+        self.inner
+            .tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter(|t| matches!(t.status, DownloadStatus::Downloading { .. }))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Asynchronous background worker loop processing queued download tasks.
+async fn worker_loop(inner: Arc<DownloaderInner>) {
+    loop {
+        // Pick the next Pending task
+        let next_task = {
+            let tasks = match inner.tasks.lock() {
+                Ok(guard) => guard,
+                Err(_) => break, // poisoned mutex, terminate loop
+            };
+            tasks
+                .iter()
+                .find(|t| t.status == DownloadStatus::Pending)
+                .cloned()
+        };
+
+        let Some(mut task) = next_task else {
+            tokio::select! {
+                _ = inner.notify.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+            }
+            continue;
+        };
+
+        let provider = {
+            let providers = match inner.providers.lock() {
+                Ok(guard) => guard,
+                Err(_) => break,
+            };
+            providers.get(&task.id).cloned()
+        };
+
+        let Some(provider) = provider else {
+            set_task_status(
+                &inner,
+                &task.id,
+                DownloadStatus::Failed("Source provider not found for task".to_string()),
+            );
+            continue;
+        };
+
+        // Transition to Downloading { current_page: 0, total_pages: 0 }
+        set_task_status(
+            &inner,
+            &task.id,
+            DownloadStatus::Downloading {
+                current_page: 0,
+                total_pages: 0,
+            },
+        );
+
+        if let Err(err) = process_task(&inner, &mut task, provider).await {
+            let current = get_task_status(&inner, &task.id);
+            match current {
+                Some(DownloadStatus::Paused) => {
+                    // Task was intentionally paused; leave state as Paused
+                }
+                None => {
+                    // Task was cancelled / removed; no state to update
+                }
+                _ => {
+                    set_task_status(&inner, &task.id, DownloadStatus::Failed(err.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Executes page fetching, concurrent downloading, CBZ packaging, and SQLite indexing.
+async fn process_task(
+    inner: &Arc<DownloaderInner>,
+    task: &mut DownloadTask,
+    provider: Arc<dyn SourceProvider>,
+) -> anyhow::Result<()> {
+    // 1. Fetch page URLs from source provider
+    let urls = provider
+        .get_page_urls(&task.chapter_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to retrieve page URLs: {e}"))?;
+
+    if urls.is_empty() {
+        return Err(anyhow::anyhow!("Chapter contains no pages"));
+    }
+
+    let total_pages = urls.len();
+    task.total_pages = total_pages;
+
+    if is_task_interrupted(inner, &task.id)? {
+        return Ok(());
+    }
+
+    set_task_progress(inner, &task.id, 0, total_pages);
+
+    // 2. Concurrently download pages (bounded by semaphore)
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PAGE_DOWNLOADS));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (page_idx, url) in urls.into_iter().enumerate() {
+        let sem = semaphore.clone();
+        let client = inner.client.clone();
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("Concurrency semaphore closed"))?;
+
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("HTTP GET failed for {url}: {e}"))?
+                .error_for_status()
+                .map_err(|e| anyhow::anyhow!("HTTP status error for {url}: {e}"))?;
+
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed reading response bytes for {url}: {e}"))?;
+
+            Ok::<(usize, Vec<u8>), anyhow::Error>((page_idx, bytes.to_vec()))
+        });
+    }
+
+    let mut downloaded_pages: Vec<Option<Vec<u8>>> = vec![None; total_pages];
+    let mut downloaded_count = 0;
+
+    while let Some(join_result) = join_set.join_next().await {
+        if is_task_interrupted(inner, &task.id)? {
+            join_set.abort_all();
+            return Ok(());
+        }
+
+        let (idx, page_bytes) = join_result
+            .map_err(|e| anyhow::anyhow!("Worker join error: {e}"))?
+            .map_err(|e| anyhow::anyhow!("Download failed: {e}"))?;
+
+        if idx < total_pages {
+            downloaded_pages[idx] = Some(page_bytes);
+            downloaded_count += 1;
+            set_task_progress(inner, &task.id, downloaded_count, total_pages);
+        }
+    }
+
+    if is_task_interrupted(inner, &task.id)? {
+        return Ok(());
+    }
+
+    // Collect verified pages in sequential order
+    let mut pages = Vec::with_capacity(total_pages);
+    for (idx, maybe_page) in downloaded_pages.into_iter().enumerate() {
+        match maybe_page {
+            Some(p) => pages.push(p),
+            None => return Err(anyhow::anyhow!("Missing downloaded page at index {idx}")),
+        }
+    }
+
+    // 3. Create CBZ archive on disk
+    let sanitized_title = sanitize_filename(&task.manga_title);
+    let sanitized_chapter = sanitize_filename(&task.chapter_number);
+    let download_dir = inner
+        .download_dir
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or_else(|_| PathBuf::from("./downloads"));
+    let target_dir = download_dir.join(&sanitized_title);
+
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| anyhow::anyhow!("Failed to create directory {target_dir:?}: {e}"))?;
+
+    // Download series cover to <download_dir>/<Sanitized Series Title>/cover.jpg if missing
+    let series_cover_file = target_dir.join("cover.jpg");
+    if !series_cover_file.is_file() {
+        if let Ok(details) = provider.get_manga_details(&task.manga_id).await {
+            if !details.item.cover_url.is_empty() {
+                if let Ok(resp) = inner.client.get(&details.item.cover_url).send().await {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let _ = std::fs::write(&series_cover_file, &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let file_name = format!("Ch. {sanitized_chapter}.cbz");
+    let cbz_path = target_dir.join(&file_name);
+    let temp_cbz_path = target_dir.join(format!(".tmp_{file_name}"));
+
+    create_cbz_archive(&temp_cbz_path, &pages)?;
+
+    std::fs::rename(&temp_cbz_path, &cbz_path)
+        .map_err(|e| anyhow::anyhow!("Failed to rename temp CBZ to {cbz_path:?}: {e}"))?;
+
+    // 4. Automatic SQLite Indexing (Series + Chapter hierarchy + Book compatibility)
+    let series_id = inner.db.get_or_create_series(
+        &task.manga_title,
+        Some(&task.manga_id),
+        if series_cover_file.is_file() {
+            Some(&series_cover_file)
+        } else {
+            None
+        },
+    )?;
+
+    let ch_num = task.chapter_number.parse::<f64>().unwrap_or_else(|_| {
+        task.chapter_number
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<String>()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+    });
+
+    let db_ch = crate::db::DbChapter {
+        id: None,
+        series_id,
+        title: format!("Chapter {}", task.chapter_number),
+        chapter_number: ch_num,
+        file_path: cbz_path.clone(),
+        page_count: total_pages,
+        current_page: 0,
+        is_read: false,
+    };
+    let _ = inner.db.insert_or_update_chapter(&db_ch);
+
+    let mut meta = BookMetadata::new(cbz_path.clone(), BookFormat::Cbz);
+    meta.title = format!("{} - Ch. {}", task.manga_title, task.chapter_number);
+    meta.total_pages = total_pages;
+
+    let book_id = inner
+        .db
+        .insert_or_update_book(&meta)
+        .map_err(|e| anyhow::anyhow!("Failed to index downloaded book into SQLite: {e}"))?;
+
+    // Save cover thumbnail from page 1 if series cover wasn't downloaded
+    if !series_cover_file.is_file() {
+        if let Some(first_page) = pages.first() {
+            if !first_page.is_empty() {
+                if let Ok(cover_thumb) = inner.db.save_cover(book_id, first_page) {
+                    let _ = inner.db.update_series_cover(series_id, &cover_thumb);
+                }
+            }
+        }
+    } else {
+        let _ = inner.db.update_series_cover(series_id, &series_cover_file);
+    }
+
+    // 5. Mark Completed
+    set_task_status(inner, &task.id, DownloadStatus::Completed);
+
+    // Free provider reference from memory
+    if let Ok(mut providers) = inner.providers.lock() {
+        providers.remove(&task.id);
+    }
+
+    Ok(())
+}
+
+/// Builds a standard CBZ (ZIP) archive from in-memory pages with sequential 3-digit naming.
+pub fn create_cbz_archive(path: &Path, pages: &[Vec<u8>]) -> anyhow::Result<()> {
+    let file = std::fs::File::create(path)
+        .map_err(|e| anyhow::anyhow!("Failed to create CBZ file at {path:?}: {e}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    for (i, page_bytes) in pages.iter().enumerate() {
+        let entry_name = format!("{:03}.jpg", i + 1);
+        zip.start_file(&entry_name, options)
+            .map_err(|e| anyhow::anyhow!("Failed to start zip entry {entry_name}: {e}"))?;
+        zip.write_all(page_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to write page {entry_name} bytes: {e}"))?;
+    }
+
+    zip.finish()
+        .map_err(|e| anyhow::anyhow!("Failed to finish CBZ archive: {e}"))?;
+
+    Ok(())
+}
+
+/// Builds a CBZ archive directly in memory, returning the complete archive bytes.
+pub fn create_cbz_in_memory(pages: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for (i, page_bytes) in pages.iter().enumerate() {
+            let entry_name = format!("{:03}.jpg", i + 1);
+            zip.start_file(&entry_name, options)
+                .map_err(|e| anyhow::anyhow!("Failed to start zip entry {entry_name}: {e}"))?;
+            zip.write_all(page_bytes)
+                .map_err(|e| anyhow::anyhow!("Failed to write page {entry_name} bytes: {e}"))?;
+        }
+
+        zip.finish()
+            .map_err(|e| anyhow::anyhow!("Failed to finish in-memory CBZ: {e}"))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Sanitizes a string for filesystem directory and file names.
+pub fn sanitize_filename(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+
+    let trimmed = sanitized.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "Unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ============================================================================
+// INTERNAL STATE HELPERS
+// ============================================================================
+
+fn set_task_status(inner: &DownloaderInner, task_id: &str, status: DownloadStatus) {
+    if let Ok(mut tasks) = inner.tasks.lock() {
+        if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+            task.status = status;
+        }
+    }
+}
+
+fn set_task_progress(
+    inner: &DownloaderInner,
+    task_id: &str,
+    downloaded_pages: usize,
+    total_pages: usize,
+) {
+    if let Ok(mut tasks) = inner.tasks.lock() {
+        if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+            task.downloaded_pages = downloaded_pages;
+            task.total_pages = total_pages;
+            task.status = DownloadStatus::Downloading {
+                current_page: downloaded_pages,
+                total_pages,
+            };
+        }
+    }
+}
+
+fn get_task_status(inner: &DownloaderInner, task_id: &str) -> Option<DownloadStatus> {
+    inner
+        .tasks
+        .lock()
+        .ok()?
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.status.clone())
+}
+
+fn is_task_interrupted(inner: &DownloaderInner, task_id: &str) -> anyhow::Result<bool> {
+    let tasks = inner
+        .tasks
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Tasks lock poisoned: {e}"))?;
+
+    match tasks.iter().find(|t| t.id == task_id) {
+        None => Ok(true), // Cancelled / removed
+        Some(t) => match t.status {
+            DownloadStatus::Paused => Ok(true),
+            _ => Ok(false),
+        },
+    }
+}
+
+// ============================================================================
+// UNIT TESTS
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{MangaDetail, MangaItem};
+    use std::io::Read;
+
+    /// Mock SourceProvider for offline testing.
+    struct MockSourceProvider {
+        page_urls: Vec<String>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceProvider for MockSourceProvider {
+        fn name(&self) -> &'static str {
+            "MockProvider"
+        }
+
+        async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
+            Ok(MangaDetail {
+                item: MangaItem {
+                    id: manga_id.to_string(),
+                    source: "mock".to_string(),
+                    title: "Test Manga".to_string(),
+                    author: None,
+                    cover_url: "".to_string(),
+                    description: "".to_string(),
+                    status: "ongoing".to_string(),
+                    tags: vec![],
+                    latest_chapter: None,
+                    in_library: false,
+                },
+                chapters: vec![],
+            })
+        }
+
+        async fn get_chapters(
+            &self,
+            _manga_id: &str,
+            _lang: Option<&str>,
+        ) -> anyhow::Result<Vec<ChapterItem>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
+            if self.fail {
+                Err(anyhow::anyhow!("Mock failure retrieving pages"))
+            } else {
+                Ok(self.page_urls.clone())
+            }
+        }
+    }
+
+    fn sample_chapter(id: &str, chapter_num: &str) -> ChapterItem {
+        ChapterItem {
+            id: id.to_string(),
+            manga_id: "manga-1".to_string(),
+            chapter_number: chapter_num.to_string(),
+            title: format!("Chapter {chapter_num}"),
+            language: "en".to_string(),
+            publish_date: "2026-01-01".to_string(),
+            downloaded: false,
+            read: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queue_insertion_and_get_tasks() {
+        let db = Database::open_in_memory().expect("open db failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+
+        let provider = Arc::new(MockSourceProvider {
+            page_urls: vec!["http://example.com/p1.jpg".into()],
+            fail: false,
+        });
+
+        let ch = sample_chapter("ch-1", "1");
+        downloader
+            .enqueue("manga-1", "Frieren", &ch, provider)
+            .expect("enqueue failed");
+
+        let tasks = downloader.get_tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "ch-1");
+        assert_eq!(tasks[0].manga_title, "Frieren");
+        assert_eq!(tasks[0].chapter_number, "1");
+    }
+
+    #[tokio::test]
+    async fn test_pause_resume_cancel() {
+        let db = Database::open_in_memory().expect("open db failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+
+        let provider = Arc::new(MockSourceProvider {
+            page_urls: vec!["http://example.com/1.jpg".into()],
+            fail: false,
+        });
+
+        let ch = sample_chapter("ch-pause-test", "2");
+        downloader
+            .enqueue("manga-1", "Dungeon Meshi", &ch, provider)
+            .expect("enqueue failed");
+
+        // Pause
+        downloader.pause("ch-pause-test");
+        let tasks_paused = downloader.get_tasks();
+        assert_eq!(tasks_paused[0].status, DownloadStatus::Paused);
+
+        // Resume
+        downloader.resume("ch-pause-test");
+        let tasks_resumed = downloader.get_tasks();
+        assert_eq!(tasks_resumed[0].status, DownloadStatus::Pending);
+
+        // Cancel
+        downloader.cancel("ch-pause-test");
+        let tasks_cancelled = downloader.get_tasks();
+        assert!(tasks_cancelled.is_empty());
+    }
+
+    #[test]
+    fn test_cbz_creation_in_memory() {
+        let page1 = b"\xFF\xD8\xFF\xE0MockJpegDataPage1".to_vec();
+        let page2 = b"\xFF\xD8\xFF\xE0MockJpegDataPage2".to_vec();
+        let page3 = b"\xFF\xD8\xFF\xE0MockJpegDataPage3".to_vec();
+
+        let cbz_bytes = create_cbz_in_memory(&[page1.clone(), page2.clone(), page3.clone()])
+            .expect("create_cbz_in_memory failed");
+
+        assert!(!cbz_bytes.is_empty());
+
+        // Validate ZIP structure
+        let cursor = std::io::Cursor::new(cbz_bytes);
+        let mut archive = zip::ZipArchive::new(cursor).expect("zip archive parse failed");
+        assert_eq!(archive.len(), 3);
+
+        // Verify sequential 001.jpg, 002.jpg, 003.jpg names
+        {
+            let mut file1 = archive.by_name("001.jpg").expect("001.jpg not found");
+            let mut data1 = Vec::new();
+            file1.read_to_end(&mut data1).unwrap();
+            assert_eq!(data1, page1);
+        }
+
+        {
+            let mut file2 = archive.by_name("002.jpg").expect("002.jpg not found");
+            let mut data2 = Vec::new();
+            file2.read_to_end(&mut data2).unwrap();
+            assert_eq!(data2, page2);
+        }
+
+        {
+            let mut file3 = archive.by_name("003.jpg").expect("003.jpg not found");
+            let mut data3 = Vec::new();
+            file3.read_to_end(&mut data3).unwrap();
+            assert_eq!(data3, page3);
+        }
+    }
+
+    #[test]
+    fn test_cbz_creation_on_disk() {
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let target_file = temp_dir.path().join("test_chapter.cbz");
+
+        let p1 = b"FakeImageData1".to_vec();
+        let p2 = b"FakeImageData2".to_vec();
+
+        create_cbz_archive(&target_file, &[p1.clone(), p2.clone()])
+            .expect("create_cbz_archive failed");
+
+        assert!(target_file.exists());
+
+        let file = std::fs::File::open(&target_file).expect("open cbz failed");
+        let mut archive = zip::ZipArchive::new(file).expect("zip parse failed");
+        assert_eq!(archive.len(), 2);
+
+        let entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.name(), "001.jpg");
+    }
+
+    #[test]
+    fn test_filename_sanitization() {
+        assert_eq!(sanitize_filename("One Piece: Film Red"), "One Piece_ Film Red");
+        assert_eq!(sanitize_filename("Fate/stay night"), "Fate_stay night");
+        assert_eq!(sanitize_filename("Chapter 12.5?*"), "Chapter 12.5__");
+        assert_eq!(sanitize_filename("..."), "Unknown");
+        assert_eq!(sanitize_filename("  "), "Unknown");
+    }
+
+    #[tokio::test]
+    async fn test_full_download_flow_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Spin up local mock HTTP server
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener failed");
+        let local_addr = listener.local_addr().expect("local addr failed");
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = b"\x89PNG\r\n\x1a\nMockPngBytes";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db.clone(), temp_dir.path().to_path_buf());
+
+        let page1 = format!("http://{}/page1.png", local_addr);
+        let page2 = format!("http://{}/page2.png", local_addr);
+
+        let provider = Arc::new(MockSourceProvider {
+            page_urls: vec![page1, page2],
+            fail: false,
+        });
+
+        let ch = sample_chapter("ch-end-to-end", "42");
+        downloader
+            .enqueue("manga-e2e", "Chainsaw Man", &ch, provider)
+            .expect("enqueue failed");
+
+        // Wait up to 5 seconds for background worker to complete
+        let mut completed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let tasks = downloader.get_tasks();
+            if let Some(t) = tasks.iter().find(|t| t.id == "ch-end-to-end") {
+                if t.status == DownloadStatus::Completed {
+                    completed = true;
+                    assert_eq!(t.total_pages, 2);
+                    assert_eq!(t.downloaded_pages, 2);
+                    break;
+                }
+            }
+        }
+        assert!(completed, "Task did not reach Completed status in time");
+
+        // Verify CBZ file exists on disk with Ch. <num>.cbz naming
+        let expected_file = temp_dir
+            .path()
+            .join("Chainsaw Man")
+            .join("Ch. 42.cbz");
+        assert!(expected_file.exists(), "CBZ file was not created on disk");
+
+        // Verify Series hierarchy in SQLite
+        let series_list = db.list_series(None).expect("list_series failed");
+        assert_eq!(series_list.len(), 1);
+        assert_eq!(series_list[0].series.title, "Chainsaw Man");
+        assert_eq!(series_list[0].chapters.len(), 1);
+        assert_eq!(series_list[0].chapters[0].chapter_number, 42.0);
+
+        // Verify SQLite database indexed the new CBZ book
+        let books = db.list_books(None).expect("list_books failed");
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Chainsaw Man - Ch. 42");
+        assert_eq!(books[0].total_pages, 2);
+        assert_eq!(books[0].format, BookFormat::Cbz);
+
+        // Verify cover thumbnail was saved
+        assert!(books[0].cover_path.is_some());
+    }
+}

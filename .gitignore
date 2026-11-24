@@ -1,0 +1,26 @@
+# Rust build targets
+/target/
+target/
+*.exe
+*.zip
+
+# Local databases and SQLite WAL logs
+*.db
+*.db-wal
+*.db-shm
+solstice.db
+solstice_test.db
+
+# Cache and temporary folders
+cache/
+covers/
+downloads/
+.tmp*
+
+# OS specific files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs
+*.log
