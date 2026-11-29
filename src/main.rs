@@ -221,7 +221,7 @@ impl SolsticeApp {
 
         let shell_state = ShellState {
             current_tab: NavTab::Home,
-            favorites_count: library.books.iter().filter(|b| b.is_favorite).count(),
+            favorites_count: library.series_list.iter().filter(|s| s.series.is_favorite).count(),
             dark_mode: theme_mode.is_dark(),
             ..Default::default()
         };
@@ -282,7 +282,7 @@ impl SolsticeApp {
                 self.shell_state.downloads_count = active_dl;
 
                 if let AppView::Library(ref lib) = self.view {
-                    self.shell_state.favorites_count = lib.books.iter().filter(|b| b.is_favorite).count();
+                    self.shell_state.favorites_count = lib.series_list.iter().filter(|s| s.series.is_favorite).count();
                 }
 
                 if let AppView::Downloads(ref mut dl_view) = self.view {
@@ -527,6 +527,7 @@ impl SolsticeApp {
     fn handle_shell_message(&mut self, message: ShellMessage) -> Task<AppMessage> {
         match message {
             ShellMessage::TabSelected(tab) => {
+                self.release_active_reader_handles();
                 self.shell_state.current_tab = tab;
                 match tab {
                     NavTab::Library => {
@@ -536,7 +537,7 @@ impl SolsticeApp {
                             (self.cursor_position.x - ui::shell::SHELL_RAIL_WIDTH).max(0.0),
                             (self.cursor_position.y - ui::shell::SHELL_TOP_BAR_HEIGHT).max(0.0),
                         );
-                        self.shell_state.favorites_count = library.books.iter().filter(|b| b.is_favorite).count();
+                        self.shell_state.favorites_count = library.series_list.iter().filter(|s| s.series.is_favorite).count();
                         self.view = AppView::Library(library);
                         Task::none()
                     }
@@ -553,7 +554,7 @@ impl SolsticeApp {
                             (self.cursor_position.x - ui::shell::SHELL_RAIL_WIDTH).max(0.0),
                             (self.cursor_position.y - ui::shell::SHELL_TOP_BAR_HEIGHT).max(0.0),
                         );
-                        library.books.retain(|b| b.last_page > 0 || b.progress_percent > 0.0);
+                        library.series_list.retain(|s| s.chapters.iter().any(|c| c.current_page > 0 || c.is_read));
                         self.view = AppView::Library(library);
                         Task::none()
                     }
@@ -675,6 +676,7 @@ impl SolsticeApp {
             if self.fullscreen {
                 return self.update(AppMessage::ToggleFullscreen);
             } else if matches!(self.view, AppView::Manga { .. } | AppView::Epub { .. }) {
+                self.release_active_reader_handles();
                 let library = Library::new(Some(self.db.clone()));
                 self.view = AppView::Library(library);
                 return Task::none();
@@ -878,9 +880,61 @@ impl SolsticeApp {
                     }
                 }
             }
+            LibraryMessage::ConfirmDelete => {
+                // Drop any open reader BookContainer / pipeline decode tasks before touching disk
+                self.release_active_reader_handles();
+                if matches!(self.view, AppView::Manga { .. } | AppView::Epub { .. }) {
+                    self.view = AppView::Library(Library::new(Some(self.db.clone())));
+                }
+
+                // Cancel any active downloader tasks matching the series being deleted
+                if let AppView::Library(ref library) = self.view {
+                    if let Some(ref pending) = library.pending_delete {
+                        match pending {
+                            ui::components::context_menu::PendingDelete::SeriesFromDisk { series_id, title } => {
+                                let norm_del = db::normalize_series_title(title).to_lowercase();
+                                let source_id = self
+                                    .db
+                                    .get_series_by_id(*series_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.series.source_id);
+                                for task in self.downloader.get_tasks() {
+                                    let norm_task = db::normalize_series_title(&task.manga_title).to_lowercase();
+                                    let matches_source = source_id.as_deref().is_some_and(|sid| sid == task.manga_id);
+                                    if matches_source || norm_task == norm_del {
+                                        let _ = self.downloader.cancel(&task.id);
+                                    }
+                                }
+                            }
+                            ui::components::context_menu::PendingDelete::Chapter { chapter_id: _, title: _, file_path } => {
+                                if let Some(parent_name) = file_path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                                    let norm_parent = db::normalize_series_title(parent_name).to_lowercase();
+                                    for task in self.downloader.get_tasks() {
+                                        let norm_task = db::normalize_series_title(&task.manga_title).to_lowercase();
+                                        if norm_task == norm_parent {
+                                            let _ = self.downloader.cancel(&task.id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let AppView::Library(ref mut library) = self.view {
+                    let task = library.update(LibraryMessage::ConfirmDelete).map(AppMessage::Library);
+                    self.shell_state.favorites_count = library.series_list.iter().filter(|s| s.series.is_favorite).count();
+                    task
+                } else {
+                    Task::none()
+                }
+            }
             other => {
                 if let AppView::Library(ref mut library) = self.view {
-                    library.update(other).map(AppMessage::Library)
+                    let task = library.update(other).map(AppMessage::Library);
+                    self.shell_state.favorites_count = library.series_list.iter().filter(|s| s.series.is_favorite).count();
+                    task
                 } else {
                     Task::none()
                 }
@@ -1272,10 +1326,13 @@ impl SolsticeApp {
     fn handle_manga_message(&mut self, manga_msg: MangaMessage) -> Task<AppMessage> {
         match manga_msg {
             MangaMessage::BackToLibrary => {
-                if let AppView::Manga { reader, .. } = &self.view {
-                    if reader.chapter_info.is_some() {
-                        return self.update(AppMessage::Shell(ShellMessage::TabSelected(NavTab::Home)));
-                    }
+                let is_remote = matches!(
+                    &self.view,
+                    AppView::Manga { reader, .. } if reader.chapter_info.is_some()
+                );
+                self.release_active_reader_handles();
+                if is_remote {
+                    return self.update(AppMessage::Shell(ShellMessage::TabSelected(NavTab::Home)));
                 }
                 let library = Library::new(Some(self.db.clone()));
                 self.view = AppView::Library(library);
@@ -1511,6 +1568,13 @@ impl SolsticeApp {
                     Task::none()
                 }
             }
+        }
+    }
+
+    fn release_active_reader_handles(&mut self) {
+        if let AppView::Manga { pipeline, reader, .. } = &mut self.view {
+            pipeline.clear_cache();
+            reader.current_pages_data.clear();
         }
     }
 

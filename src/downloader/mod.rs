@@ -362,7 +362,13 @@ async fn process_task(
     }
 
     // 3. Create CBZ archive on disk
-    let sanitized_title = sanitize_filename(&task.manga_title);
+    let normalized_title = crate::db::normalize_series_title(&task.manga_title);
+    let canonical_title = if normalized_title.is_empty() {
+        task.manga_title.clone()
+    } else {
+        normalized_title
+    };
+    let sanitized_title = sanitize_filename(&canonical_title);
     let sanitized_chapter = sanitize_filename(&task.chapter_number);
     let download_dir = inner
         .download_dir
@@ -388,6 +394,15 @@ async fn process_task(
         }
     }
 
+    // Fallback: write page 1 to <download_dir>/<Sanitized Series Title>/cover.jpg so cover stays isolated per series
+    if !series_cover_file.is_file() {
+        if let Some(first_page) = pages.first() {
+            if !first_page.is_empty() {
+                let _ = std::fs::write(&series_cover_file, first_page);
+            }
+        }
+    }
+
     let file_name = format!("Ch. {sanitized_chapter}.cbz");
     let cbz_path = target_dir.join(&file_name);
     let temp_cbz_path = target_dir.join(format!(".tmp_{file_name}"));
@@ -398,14 +413,16 @@ async fn process_task(
         .map_err(|e| anyhow::anyhow!("Failed to rename temp CBZ to {cbz_path:?}: {e}"))?;
 
     // 4. Automatic SQLite Indexing (Series + Chapter hierarchy + Book compatibility)
+    let cover_opt = if series_cover_file.is_file() {
+        Some(series_cover_file.as_path())
+    } else {
+        None
+    };
+
     let series_id = inner.db.get_or_create_series(
-        &task.manga_title,
+        &canonical_title,
         Some(&task.manga_id),
-        if series_cover_file.is_file() {
-            Some(&series_cover_file)
-        } else {
-            None
-        },
+        cover_opt,
     )?;
 
     let ch_num = task.chapter_number.parse::<f64>().unwrap_or_else(|_| {
@@ -430,25 +447,23 @@ async fn process_task(
     let _ = inner.db.insert_or_update_chapter(&db_ch);
 
     let mut meta = BookMetadata::new(cbz_path.clone(), BookFormat::Cbz);
-    meta.title = format!("{} - Ch. {}", task.manga_title, task.chapter_number);
+    meta.title = format!("{} - Ch. {}", canonical_title, task.chapter_number);
     meta.total_pages = total_pages;
+    meta.cover_path = cover_opt.map(Path::to_path_buf);
 
-    let book_id = inner
+    let _book_id = inner
         .db
         .insert_or_update_book(&meta)
         .map_err(|e| anyhow::anyhow!("Failed to index downloaded book into SQLite: {e}"))?;
 
-    // Save cover thumbnail from page 1 if series cover wasn't downloaded
-    if !series_cover_file.is_file() {
-        if let Some(first_page) = pages.first() {
-            if !first_page.is_empty() {
-                if let Ok(cover_thumb) = inner.db.save_cover(book_id, first_page) {
-                    let _ = inner.db.update_series_cover(series_id, &cover_thumb);
-                }
+    if let Some(cover_path) = cover_opt {
+        let _ = inner.db.update_series_cover(series_id, cover_path);
+    } else if let Some(first_page) = pages.first() {
+        if !first_page.is_empty() {
+            if let Ok(cover_thumb) = inner.db.save_series_cover(&canonical_title, Some(&task.manga_id), first_page) {
+                let _ = inner.db.update_series_cover(series_id, &cover_thumb);
             }
         }
-    } else {
-        let _ = inner.db.update_series_cover(series_id, &series_cover_file);
     }
 
     // 5. Mark Completed

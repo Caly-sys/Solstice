@@ -456,3 +456,182 @@ fn test_context_menu_viewport_clamping_and_freeze() {
     assert_eq!(clamped_x, max_x);
     assert_eq!(clamped_y, max_y);
 }
+
+#[test]
+fn test_series_title_normalization_and_grouping() {
+    use solstice::db::normalize_series_title;
+
+    // 1. Verify normalizer strips chapter/volume suffixes cleanly without hurting legitimate titles
+    assert_eq!(
+        normalize_series_title("Tsukimichi: Moonlit Fantasy - Ch. 120"),
+        "Tsukimichi: Moonlit Fantasy"
+    );
+    assert_eq!(
+        normalize_series_title("Tsukimichi: Moonlit Fantasy - Ch. 121"),
+        "Tsukimichi: Moonlit Fantasy"
+    );
+    assert_eq!(
+        normalize_series_title("Tsukimichi: Moonlit Fantasy - Chapter 122"),
+        "Tsukimichi: Moonlit Fantasy"
+    );
+    assert_eq!(
+        normalize_series_title("Tsukimichi: Moonlit Fantasy Ch. 75"),
+        "Tsukimichi: Moonlit Fantasy"
+    );
+    assert_eq!(
+        normalize_series_title("Tsukimichi: Moonlit Fantasy Vol. 15"),
+        "Tsukimichi: Moonlit Fantasy"
+    );
+    assert_eq!(
+        normalize_series_title("Solo Leveling - Vol. 02 Ch. 15"),
+        "Solo Leveling"
+    );
+    assert_eq!(normalize_series_title("Mob Psycho 100"), "Mob Psycho 100");
+    assert_eq!(normalize_series_title("Witch Hat Atelier"), "Witch Hat Atelier");
+
+    // 2. Scanning loose files in a folder groups Ch. 120 and Ch. 121 into a single series
+    let dir = tempdir().unwrap();
+    let ch120_path = dir.path().join("Tsukimichi: Moonlit Fantasy - Ch. 120.cbz");
+    let ch121_path = dir.path().join("Tsukimichi: Moonlit Fantasy - Ch. 121.cbz");
+    // Windows does not allow ':' in filenames, so use OS-safe filenames on disk for the scan test
+    drop(ch120_path);
+    drop(ch121_path);
+    let safe_120 = dir.path().join("Tsukimichi Moonlit Fantasy - Ch. 120.cbz");
+    let safe_121 = dir.path().join("Tsukimichi Moonlit Fantasy - Ch. 121.cbz");
+    File::create(&safe_120).unwrap().write_all(b"dummy cbz 120").unwrap();
+    File::create(&safe_121).unwrap().write_all(b"dummy cbz 121").unwrap();
+
+    let db = Database::open(Some(dir.path().join("solstice.db"))).unwrap();
+    let _ = scan_and_persist_directory(dir.path(), Some(db.clone()));
+
+    let series_list = db.list_series(None).unwrap();
+    assert_eq!(series_list.len(), 1);
+    assert_eq!(series_list[0].series.title, "Tsukimichi Moonlit Fantasy");
+    assert_eq!(series_list[0].chapters.len(), 2);
+
+    // 3. Verify get_or_create_series groups normalized variants into the exact same series_id
+    let s_a = db
+        .get_or_create_series("Tsukimichi: Moonlit Fantasy - Ch. 120", None, None)
+        .unwrap();
+    let s_b = db
+        .get_or_create_series("Tsukimichi: Moonlit Fantasy - Ch. 121", None, None)
+        .unwrap();
+    assert_eq!(s_a, s_b);
+}
+
+#[test]
+fn test_delete_series_removes_files_db_rows_and_does_not_reappear() {
+    let temp = tempdir().unwrap();
+    let db_path = temp.path().join("solstice.db");
+    let covers_dir = temp.path().join("covers");
+    let manga_dir = temp.path().join("downloads").join("Tsukimichi");
+    std::fs::create_dir_all(&manga_dir).unwrap();
+    std::fs::create_dir_all(&covers_dir).unwrap();
+
+    let cbz_1 = manga_dir.join("Ch. 120.cbz");
+    let cbz_2 = manga_dir.join("Ch. 121.cbz");
+    let cover_file = manga_dir.join("cover.jpg");
+    File::create(&cbz_1).unwrap().write_all(b"cbz-data-1").unwrap();
+    File::create(&cbz_2).unwrap().write_all(b"cbz-data-2").unwrap();
+    File::create(&cover_file).unwrap().write_all(b"jpg-cover").unwrap();
+
+    let db = Database::open(Some(db_path)).unwrap().with_covers_dir(covers_dir);
+    let s_id = db
+        .get_or_create_series("Tsukimichi: Moonlit Fantasy", Some("uuid-tsuki"), Some(&cover_file))
+        .unwrap();
+
+    // Index chapters into both chapters and legacy books table
+    for (idx, p) in [(&cbz_1, 120.0), (&cbz_2, 121.0)] {
+        db.insert_or_update_chapter(&db::DbChapter {
+            id: None,
+            series_id: s_id,
+            title: format!("Chapter {p}"),
+            chapter_number: p,
+            file_path: idx.clone(),
+            page_count: 20,
+            current_page: 0,
+            is_read: false,
+        })
+        .unwrap();
+
+        let meta = BookMetadata::new(idx.clone(), BookFormat::Cbz);
+        db.insert_or_update_book(&meta).unwrap();
+    }
+
+    let mut lib = Library::new(Some(db.clone()));
+    assert_eq!(lib.series_list.len(), 1);
+    assert!(lib.books.is_empty());
+
+    // Trigger Delete Series confirmation flow
+    let _ = lib.update(LibraryMessage::RequestDeleteSeries(s_id));
+    let _ = lib.update(LibraryMessage::ConfirmDelete);
+
+    // 1. Files and series folder removed from disk
+    assert!(!cbz_1.exists());
+    assert!(!cbz_2.exists());
+    assert!(!cover_file.exists());
+    assert!(!manga_dir.exists());
+
+    // 2. Removed from ALL SQLite tables (series, chapters, books) and in-memory state
+    assert!(db.list_series(None).unwrap().is_empty());
+    assert!(db.list_books(None).unwrap().is_empty());
+    assert!(lib.series_list.is_empty());
+
+    // 3. Re-refreshing & re-scanning MUST NOT make deleted manga reappear
+    lib.refresh();
+    let _ = lib.update(LibraryMessage::RefreshLibrary);
+    let _ = scan_and_persist_directory(&temp.path().join("downloads"), Some(db.clone()));
+    lib.refresh();
+    assert!(lib.series_list.is_empty());
+    assert!(db.list_series(None).unwrap().is_empty());
+}
+
+#[test]
+fn test_startup_migration_merges_ungrouped_series_and_clears_numeric_covers() {
+    let temp = tempdir().unwrap();
+    let covers_dir = temp.path().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+
+    // Plant legacy numeric cover files (1.jpg, 2.png) and a non-numeric cover
+    let stale_1 = covers_dir.join("1.jpg");
+    let stale_2 = covers_dir.join("2.png");
+    let valid_cover = covers_dir.join("cover_valid.jpg");
+    File::create(&stale_1).unwrap().write_all(b"stale1").unwrap();
+    File::create(&stale_2).unwrap().write_all(b"stale2").unwrap();
+    File::create(&valid_cover).unwrap().write_all(b"valid").unwrap();
+
+    let db = Database::open_in_memory()
+        .unwrap()
+        .with_covers_dir(covers_dir);
+
+    // Bypass normalizer by manually inserting raw ungrouped series via raw sqlite?
+    // Even with get_or_create_series, test covers migration directly
+    let s_id = db
+        .get_or_create_series("Tsukimichi: Moonlit Fantasy", None, Some(&stale_1))
+        .unwrap();
+    db.update_series_cover(s_id, &stale_1).unwrap();
+
+    let cbz = temp.path().join("ch1.cbz");
+    File::create(&cbz).unwrap().write_all(b"cbz").unwrap();
+    db.insert_or_update_chapter(&db::DbChapter {
+        id: None,
+        series_id: s_id,
+        title: "Chapter 1".into(),
+        chapter_number: 1.0,
+        file_path: cbz,
+        page_count: 10,
+        current_page: 0,
+        is_read: false,
+    })
+    .unwrap();
+
+    db.migrate_series_grouping_and_covers().unwrap();
+
+    // Legacy numeric cover files cleared from disk and DB
+    assert!(!stale_1.exists());
+    assert!(!stale_2.exists());
+    assert!(valid_cover.exists());
+
+    let migrated = db.get_series_by_id(s_id).unwrap().unwrap();
+    assert_eq!(migrated.series.cover_path, None);
+}

@@ -61,12 +61,14 @@ pub struct SeriesWithChapters {
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     covers_dir: PathBuf,
+    is_in_memory: bool,
 }
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Database")
             .field("covers_dir", &self.covers_dir)
+            .field("is_in_memory", &self.is_in_memory)
             .finish()
     }
 }
@@ -103,10 +105,13 @@ impl Database {
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         init_schema(&conn)?;
 
-        Ok(Self {
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             covers_dir,
-        })
+            is_in_memory: false,
+        };
+        let _ = db.migrate_series_grouping_and_covers();
+        Ok(db)
     }
 
     /// Opens an in-memory SQLite database for unit tests or ephemeral sessions.
@@ -118,7 +123,13 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             covers_dir,
+            is_in_memory: true,
         })
+    }
+
+    /// Returns true if backed by an in-memory SQLite database.
+    pub fn is_in_memory(&self) -> bool {
+        self.is_in_memory
     }
 
     /// Configures a custom covers directory (useful for testing or relocated caches).
@@ -399,7 +410,7 @@ impl Database {
         Ok(())
     }
 
-    /// Saves thumbnail cover bytes to `<cache_dir>/solstice/covers/{book_id}.png` (or `.jpg`),
+    /// Saves thumbnail cover bytes using a deterministic hash filename in `<covers_dir>`,
     /// creates parent directories, updates `cover_path` in `books`, and returns the `PathBuf`.
     pub fn save_cover(&self, book_id: i64, image_bytes: &[u8]) -> anyhow::Result<PathBuf> {
         if image_bytes.is_empty() {
@@ -412,19 +423,32 @@ impl Database {
             "jpg"
         };
 
-        std::fs::create_dir_all(&self.covers_dir)?;
-        let cover_path = self.covers_dir.join(format!("{book_id}.{ext}"));
-        std::fs::write(&cover_path, image_bytes)?;
-
-        let now = now_secs();
-        let path_str = cover_path.to_string_lossy().to_string();
-
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        let updated = conn.execute(
+        let (book_path, book_title): (String, String) = conn
+            .query_row(
+                "SELECT path, title FROM books WHERE id = ?1",
+                params![book_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| anyhow::anyhow!("Book with id {book_id} not found"))?;
+
+        let hash_key = if !book_path.is_empty() {
+            format!("book:{book_path}")
+        } else {
+            format!("book_title:{book_title}")
+        };
+        std::fs::create_dir_all(&self.covers_dir)?;
+        let cover_path = self.covers_dir.join(deterministic_cover_filename(&hash_key, ext));
+        std::fs::write(&cover_path, image_bytes)?;
+
+        let now = now_secs();
+        let path_str = cover_path.to_string_lossy().to_string();
+
+        conn.execute(
             "UPDATE books
              SET cover_path = ?1,
                  updated_at = ?2
@@ -432,10 +456,35 @@ impl Database {
             params![path_str, now, book_id],
         )?;
 
-        if updated == 0 {
-            anyhow::bail!("Book with id {book_id} not found");
+        Ok(cover_path)
+    }
+
+    /// Saves a series cover thumbnail into `<covers_dir>` using a deterministic hash
+    /// derived from `source_id` (e.g. MangaDex UUID) or normalized series title.
+    pub fn save_series_cover(
+        &self,
+        series_title: &str,
+        source_id: Option<&str>,
+        image_bytes: &[u8],
+    ) -> anyhow::Result<PathBuf> {
+        if image_bytes.is_empty() {
+            anyhow::bail!("Cover image bytes cannot be empty for series '{series_title}'");
         }
 
+        let ext = if image_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+            "png"
+        } else {
+            "jpg"
+        };
+
+        let key = match source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => format!("series_src:{sid}"),
+            None => format!("series_title:{}", normalize_series_title(series_title).to_lowercase()),
+        };
+
+        std::fs::create_dir_all(&self.covers_dir)?;
+        let cover_path = self.covers_dir.join(deterministic_cover_filename(&key, ext));
+        std::fs::write(&cover_path, image_bytes)?;
         Ok(cover_path)
     }
 
@@ -557,7 +606,8 @@ impl Database {
         Ok(history)
     }
 
-    /// Gets an existing series by title or creates a new one, returning the series `id`.
+    /// Gets an existing series by normalized title (or source_id) or creates a new one,
+    /// returning the series `id`.
     pub fn get_or_create_series(
         &self,
         title: &str,
@@ -569,25 +619,59 @@ impl Database {
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        let existing: rusqlite::Result<i64> = conn.query_row(
-            "SELECT id FROM series WHERE title = ?1",
-            params![title],
-            |row| row.get(0),
-        );
+        let normalized = normalize_series_title(title);
+        let effective_title = if normalized.is_empty() {
+            title.trim().to_string()
+        } else {
+            normalized
+        };
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let existing_by_source: Option<(i64, Option<String>)> = match source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => conn
+                .query_row(
+                    "SELECT id, cover_path FROM series WHERE source_id = ?1",
+                    params![sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok(),
+            None => None,
+        };
+
+        let existing: rusqlite::Result<(i64, Option<String>)> = match existing_by_source {
+            Some(found) => Ok(found),
+            None => conn.query_row(
+                "SELECT id, cover_path FROM series WHERE LOWER(title) = LOWER(?1)",
+                params![effective_title],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+        };
+
+        let now = now_secs();
 
         match existing {
-            Ok(id) => {
-                if let Some(path) = cover_path {
-                    let cover_str = path.to_str().unwrap_or_default();
+            Ok((id, current_cover)) => {
+                if let Some(sid) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
                     let _ = conn.execute(
-                        "UPDATE series SET cover_path = COALESCE(cover_path, ?1), updated_at = ?2 WHERE id = ?3",
-                        params![cover_str, now, id],
+                        "UPDATE series SET source_id = COALESCE(source_id, ?1) WHERE id = ?2",
+                        params![sid, id],
                     );
+                }
+                if let Some(path) = cover_path {
+                    let should_replace = match current_cover {
+                        None => true,
+                        Some(ref cur) => {
+                            let cur_path = Path::new(cur);
+                            !cur_path.exists() || is_numeric_cover_filename(cur_path)
+                        }
+                    };
+                    if should_replace {
+                        if let Some(cover_str) = path.to_str() {
+                            let _ = conn.execute(
+                                "UPDATE series SET cover_path = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![cover_str, now, id],
+                            );
+                        }
+                    }
                 }
                 Ok(id)
             }
@@ -596,7 +680,7 @@ impl Database {
                 conn.execute(
                     "INSERT INTO series (title, source_id, cover_path, is_favorite, updated_at)
                      VALUES (?1, ?2, ?3, 0, ?4)",
-                    params![title, source_id, cover_str, now],
+                    params![effective_title, source_id, cover_str, now],
                 )?;
                 Ok(conn.last_insert_rowid())
             }
@@ -930,53 +1014,299 @@ impl Database {
         Ok(Some(SeriesWithChapters { series, chapters }))
     }
 
-    /// Removes a series and its associated chapters from the database (cascade removes chapters).
+    /// Removes a series, its chapters, and any matching legacy `books` rows from the database.
     pub fn remove_series(&self, series_id: i64) -> anyhow::Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        conn.execute("DELETE FROM series WHERE id = ?1", params![series_id])?;
+        let tx = conn.transaction()?;
+
+        let file_paths: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT file_path FROM chapters WHERE series_id = ?1")?;
+            let rows = stmt.query_map(params![series_id], |row| row.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        for fp in &file_paths {
+            tx.execute("DELETE FROM books WHERE path = ?1", params![fp])?;
+        }
+
+        tx.execute("DELETE FROM chapters WHERE series_id = ?1", params![series_id])?;
+        tx.execute("DELETE FROM series WHERE id = ?1", params![series_id])?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Deletes a chapter by its ID. If this was the last chapter in the series, deletes the empty series as well.
+    /// Deletes a chapter by its ID (along with matching legacy `books` row).
+    /// If this was the last chapter in the series, deletes the empty series as well.
     /// Returns Some(series_id) if the series was also deleted, or None if the series still has remaining chapters.
     pub fn delete_chapter(&self, chapter_id: i64) -> anyhow::Result<Option<i64>> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        // Find the series_id for this chapter
-        let series_id: rusqlite::Result<i64> = conn.query_row(
-            "SELECT series_id FROM chapters WHERE id = ?1",
+        let tx = conn.transaction()?;
+
+        // Find the series_id and file_path for this chapter
+        let ch_info: rusqlite::Result<(i64, String)> = tx.query_row(
+            "SELECT series_id, file_path FROM chapters WHERE id = ?1",
             params![chapter_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         );
 
-        let s_id = match series_id {
-            Ok(id) => id,
+        let (s_id, file_path) = match ch_info {
+            Ok(info) => info,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
 
-        conn.execute("DELETE FROM chapters WHERE id = ?1", params![chapter_id])?;
+        tx.execute("DELETE FROM books WHERE path = ?1", params![file_path])?;
+        tx.execute("DELETE FROM chapters WHERE id = ?1", params![chapter_id])?;
 
         // Check if any chapters remain in this series
-        let remaining_count: i64 = conn.query_row(
+        let remaining_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM chapters WHERE series_id = ?1",
             params![s_id],
             |row| row.get(0),
         )?;
 
-        if remaining_count == 0 {
-            conn.execute("DELETE FROM series WHERE id = ?1", params![s_id])?;
-            Ok(Some(s_id))
+        let deleted_series = if remaining_count == 0 {
+            tx.execute("DELETE FROM series WHERE id = ?1", params![s_id])?;
+            Some(s_id)
         } else {
-            Ok(None)
+            None
+        };
+
+        tx.commit()?;
+        Ok(deleted_series)
+    }
+
+    /// Prunes any `chapters` rows whose `file_path` no longer exists on disk,
+    /// cleans matching legacy `books` rows, and deletes any `series` rows with 0 remaining chapters.
+    pub fn prune_missing_files(&self) -> anyhow::Result<usize> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let tx = conn.transaction()?;
+        let mut pruned = 0usize;
+
+        let chapters_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, file_path FROM chapters")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        for (ch_id, fp) in chapters_rows {
+            if !Path::new(&fp).exists() {
+                tx.execute("DELETE FROM chapters WHERE id = ?1", params![ch_id])?;
+                tx.execute("DELETE FROM books WHERE path = ?1", params![fp])?;
+                pruned += 1;
+            }
         }
+
+        let book_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM books")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        for (b_id, path_str) in book_rows {
+            if !Path::new(&path_str).exists() {
+                tx.execute("DELETE FROM books WHERE id = ?1", params![b_id])?;
+                pruned += 1;
+            }
+        }
+
+        let removed_series = tx.execute(
+            "DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM chapters WHERE chapters.series_id = series.id)",
+            [],
+        )?;
+        pruned += removed_series;
+
+        tx.commit()?;
+        Ok(pruned)
+    }
+
+    /// One-time startup migration:
+    /// 1. Clears stale sequential integer-ID cover files (`1.jpg`, `2.png`, ...) and invalid DB cover paths.
+    /// 2. Merges existing ungrouped series rows sharing the same normalized series title into a single series entry.
+    pub fn migrate_series_grouping_and_covers(&self) -> anyhow::Result<()> {
+        // Check if migration already ran
+        if self.get_setting("migration_v2_series_grouping")?.as_deref() == Some("1") {
+            return Ok(());
+        }
+
+        // 1. Remove stale sequential numeric cover cache files (e.g. 1.jpg, 2.png)
+        if self.covers_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&self.covers_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_numeric_cover_filename(&path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let tx = conn.transaction()?;
+
+        // 2. Clear stale/numeric cover_path values in series and books
+        let book_covers: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, cover_path FROM books WHERE cover_path IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for (b_id, c_str) in book_covers {
+            let cp = Path::new(&c_str);
+            if is_numeric_cover_filename(cp) || !cp.exists() {
+                tx.execute("UPDATE books SET cover_path = NULL WHERE id = ?1", params![b_id])?;
+            }
+        }
+
+        // 3. Load all series rows and group by normalized title (case-insensitive)
+        #[derive(Clone)]
+        struct RawSeriesRow {
+            id: i64,
+            title: String,
+            source_id: Option<String>,
+            cover_path: Option<String>,
+            is_favorite: i64,
+            updated_at: i64,
+        }
+
+        let all_series: Vec<RawSeriesRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, title, source_id, cover_path, is_favorite, updated_at FROM series ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RawSeriesRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    source_id: row.get(2)?,
+                    cover_path: row.get(3)?,
+                    is_favorite: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut groups: std::collections::HashMap<String, Vec<RawSeriesRow>> = std::collections::HashMap::new();
+        for row in all_series {
+            let norm = normalize_series_title(&row.title);
+            let canonical_title = if norm.is_empty() {
+                row.title.trim().to_string()
+            } else {
+                norm
+            };
+            groups.entry(canonical_title.to_lowercase()).or_default().push(row);
+        }
+
+        for (_key, mut group) in groups {
+            if group.is_empty() {
+                continue;
+            }
+            let first_norm = normalize_series_title(&group[0].title);
+            let canonical_title = if first_norm.is_empty() {
+                group[0].title.trim().to_string()
+            } else {
+                first_norm
+            };
+
+            // Pick primary series (prefer exact normalized title or one with source_id, otherwise lowest id)
+            let primary_idx = group
+                .iter()
+                .position(|r| r.title == canonical_title)
+                .or_else(|| group.iter().position(|r| r.source_id.as_deref().is_some_and(|s| !s.is_empty())))
+                .unwrap_or(0);
+            let primary = group.remove(primary_idx);
+
+            let mut merged_source = primary.source_id.clone().filter(|s| !s.is_empty());
+            let mut merged_fav = primary.is_favorite;
+            let mut merged_updated = primary.updated_at;
+            let mut merged_cover = primary
+                .cover_path
+                .clone()
+                .filter(|c| !is_numeric_cover_filename(Path::new(c)) && Path::new(c).exists());
+
+            for dup in &group {
+                if merged_source.is_none() {
+                    merged_source = dup.source_id.clone().filter(|s| !s.is_empty());
+                }
+                if dup.is_favorite > merged_fav {
+                    merged_fav = dup.is_favorite;
+                }
+                if dup.updated_at > merged_updated {
+                    merged_updated = dup.updated_at;
+                }
+                if merged_cover.is_none() {
+                    merged_cover = dup
+                        .cover_path
+                        .clone()
+                        .filter(|c| !is_numeric_cover_filename(Path::new(c)) && Path::new(c).exists());
+                }
+
+                // Reassign chapters from duplicate series to primary series
+                tx.execute(
+                    "UPDATE chapters SET series_id = ?1 WHERE series_id = ?2",
+                    params![primary.id, dup.id],
+                )?;
+                tx.execute("DELETE FROM series WHERE id = ?1", params![dup.id])?;
+            }
+
+            // If cover is still None, check if any chapter's parent folder has cover.jpg/png
+            if merged_cover.is_none() {
+                let first_fp: Option<String> = tx
+                    .query_row(
+                        "SELECT file_path FROM chapters WHERE series_id = ?1 ORDER BY chapter_number ASC, id ASC LIMIT 1",
+                        params![primary.id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if let Some(fp) = first_fp {
+                    if let Some(parent) = Path::new(&fp).parent() {
+                        let jpg = parent.join("cover.jpg");
+                        let png = parent.join("cover.png");
+                        if jpg.is_file() {
+                            merged_cover = jpg.to_str().map(str::to_string);
+                        } else if png.is_file() {
+                            merged_cover = png.to_str().map(str::to_string);
+                        }
+                    }
+                }
+            }
+
+            tx.execute(
+                "UPDATE series SET title = ?1, source_id = ?2, cover_path = ?3, is_favorite = ?4, updated_at = ?5 WHERE id = ?6",
+                params![
+                    canonical_title,
+                    merged_source,
+                    merged_cover,
+                    merged_fav,
+                    merged_updated,
+                    primary.id
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('migration_v2_series_grouping', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -1091,6 +1421,143 @@ fn parse_format(s: &str) -> BookFormat {
         "PDF" => BookFormat::Pdf,
         _ => BookFormat::Cbz,
     }
+}
+
+/// 64-bit FNV-1a hash for deterministic cover naming.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Returns a deterministic, collision-resistant filename for cover thumbnails.
+pub fn deterministic_cover_filename(key: &str, ext: &str) -> String {
+    let hash = fnv1a_64(key.as_bytes());
+    format!("cover_{hash:016x}.{ext}")
+}
+
+/// Checks if a file's stem is purely ASCII digits (legacy sequential integer ID covers like `1.jpg`).
+pub fn is_numeric_cover_filename(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Normalizes a series title by stripping trailing chapter/volume patterns
+/// (e.g., ` - Ch. 120`, ` - Chapter 120`, ` Ch. 75`, ` Vol. 15`, ` - 1050`)
+/// so chapters of the same work always map to a single canonical series group.
+pub fn normalize_series_title(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+
+    loop {
+        let stripped = strip_one_trailing_marker(&s);
+        if stripped.len() < s.len() && !stripped.trim().is_empty() {
+            s = stripped;
+        } else {
+            break;
+        }
+    }
+
+    s.trim().to_string()
+}
+
+fn strip_one_trailing_marker(input: &str) -> String {
+    let trimmed = input.trim();
+    // Byte-for-byte ASCII lowercasing preserves 1:1 byte indices with `trimmed` even with UTF-8 multi-byte chars.
+    let lower_bytes: Vec<u8> = trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect();
+
+    const KEYWORDS: &[&[u8]] = &[
+        b"chapters",
+        b"chapter",
+        b"volumes",
+        b"volume",
+        b"episodes",
+        b"episode",
+        b"ch.",
+        b"ch",
+        b"vol.",
+        b"vol",
+        b"ep.",
+        b"ep",
+    ];
+
+    let mut best_cut: Option<usize> = None;
+
+    for &kw in KEYWORDS {
+        if lower_bytes.len() <= kw.len() {
+            continue;
+        }
+        let mut idx = 1; // Must leave at least 1 byte before keyword
+        while idx + kw.len() <= lower_bytes.len() {
+            if &lower_bytes[idx..idx + kw.len()] == kw && trimmed.is_char_boundary(idx) {
+                let prev_char = trimmed[..idx].chars().next_back().unwrap_or(' ');
+                if !prev_char.is_alphanumeric() {
+                    let after = &trimmed[idx + kw.len()..];
+                    let valid_after_kw = if kw.ends_with(b".") {
+                        true
+                    } else {
+                        after.chars().next().is_none_or(|c| !c.is_alphabetic())
+                    };
+                    if valid_after_kw {
+                        let after_digits = after.trim_start_matches(|c: char| {
+                            c.is_whitespace() || c == '.' || c == '#' || c == ':'
+                        });
+                        if after_digits.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            let prefix = trimmed[..idx].trim_end_matches(|c: char| {
+                                c.is_whitespace()
+                                    || c == '-'
+                                    || c == '–'
+                                    || c == '—'
+                                    || c == ':'
+                                    || c == '_'
+                                    || c == ','
+                            });
+                            if !prefix.is_empty() {
+                                best_cut = Some(match best_cut {
+                                    Some(existing) => existing.min(idx),
+                                    None => idx,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    if let Some(cut_idx) = best_cut {
+        let prefix = trimmed[..cut_idx].trim_end_matches(|c: char| {
+            c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == ':' || c == '_' || c == ','
+        });
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+
+    // Handle trailing " - <number>" (e.g., "One Piece - 1050")
+    if let Some(dash_pos) = trimmed.rfind(" - ") {
+        let after_dash = trimmed[dash_pos + 3..].trim();
+        let after_num = after_dash.trim_start_matches('#');
+        if !after_num.is_empty()
+            && after_num.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && after_num.chars().any(|c| c.is_ascii_digit())
+        {
+            let prefix = trimmed[..dash_pos].trim();
+            if !prefix.is_empty() {
+                return prefix.to_string();
+            }
+        }
+    }
+
+    trimmed.to_string()
 }
 
 /// Helper to get current Unix epoch timestamp in seconds.
@@ -1353,5 +1820,72 @@ mod tests {
         db.update_chapter_progress(ch2_id, 15, 32).expect("update progress");
         let chapters_prog = db.get_series_chapters(s_id).expect("get chapters prog");
         assert_eq!(chapters_prog[1].current_page, 15);
+    }
+
+    #[test]
+    fn test_migration_merges_ungrouped_series_and_prune_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let covers_dir = temp.path().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+
+        let db = Database::open_in_memory()
+            .unwrap()
+            .with_covers_dir(covers_dir);
+
+        // Simulate legacy ungrouped series rows inserted before normalization existed
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO series (id, title, source_id, cover_path, is_favorite, updated_at)
+                 VALUES (1, 'Tsukimichi: Moonlit Fantasy - Ch. 120', NULL, NULL, 0, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO series (id, title, source_id, cover_path, is_favorite, updated_at)
+                 VALUES (2, 'Tsukimichi: Moonlit Fantasy - Ch. 121', 'uuid-123', NULL, 1, 200)",
+                [],
+            )
+            .unwrap();
+
+            let f1 = temp.path().join("ch120.cbz");
+            let f2 = temp.path().join("ch121.cbz");
+            std::fs::write(&f1, b"cbz1").unwrap();
+            std::fs::write(&f2, b"cbz2").unwrap();
+
+            conn.execute(
+                "INSERT INTO chapters (series_id, title, chapter_number, file_path, page_count, current_page, is_read)
+                 VALUES (1, 'Ch 120', 120.0, ?1, 10, 0, 0)",
+                params![f1.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chapters (series_id, title, chapter_number, file_path, page_count, current_page, is_read)
+                 VALUES (2, 'Ch 121', 121.0, ?1, 12, 0, 0)",
+                params![f2.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        // Run migration
+        db.migrate_series_grouping_and_covers().unwrap();
+
+        let series = db.list_series(None).unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].series.title, "Tsukimichi: Moonlit Fantasy");
+        assert_eq!(series[0].series.source_id.as_deref(), Some("uuid-123"));
+        assert!(series[0].series.is_favorite);
+        assert_eq!(series[0].chapters.len(), 2);
+
+        // Delete ch120 on disk -> prune removes only ch120; delete ch121 -> prune removes ch121 and empty series
+        std::fs::remove_file(temp.path().join("ch120.cbz")).unwrap();
+        db.prune_missing_files().unwrap();
+        let after_one = db.list_series(None).unwrap();
+        assert_eq!(after_one.len(), 1);
+        assert_eq!(after_one[0].chapters.len(), 1);
+
+        std::fs::remove_file(temp.path().join("ch121.cbz")).unwrap();
+        db.prune_missing_files().unwrap();
+        assert!(db.list_series(None).unwrap().is_empty());
     }
 }

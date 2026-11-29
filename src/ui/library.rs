@@ -124,17 +124,17 @@ impl Default for Library {
 
 impl Library {
     pub fn new(db: Option<Database>) -> Self {
-        let (books, series_list) = if let Some(ref database) = db {
-            (
-                database.list_books(None).unwrap_or_default(),
-                database.list_series(None).unwrap_or_default(),
-            )
+        let series_list = if let Some(ref database) = db {
+            if !database.is_in_memory() {
+                let _ = database.prune_missing_files();
+            }
+            database.list_series(None).unwrap_or_default()
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
 
         Self {
-            books,
+            books: Vec::new(),
             series_list,
             active_series_detail: None,
             search_query: String::new(),
@@ -154,9 +154,10 @@ impl Library {
     }
 
     pub fn with_db(mut self, db: Database) -> Self {
-        if let Ok(books) = db.list_books(None) {
-            self.books = books;
+        if !db.is_in_memory() {
+            let _ = db.prune_missing_files();
         }
+        self.books.clear();
         if let Ok(series) = db.list_series(None) {
             self.series_list = series;
         }
@@ -165,12 +166,18 @@ impl Library {
     }
 
     pub fn refresh(&mut self) {
+        self.books.clear();
         if let Some(ref db) = self.db {
-            if let Ok(books) = db.list_books(None) {
-                self.books = books;
+            if !db.is_in_memory() {
+                let _ = db.prune_missing_files();
             }
             if let Ok(series) = db.list_series(None) {
                 self.series_list = series;
+            }
+        }
+        if let Some(active_id) = self.active_series_detail {
+            if !self.series_list.iter().any(|s| s.series.id == Some(active_id)) {
+                self.active_series_detail = None;
             }
         }
     }
@@ -368,20 +375,27 @@ impl Library {
             ),
             LibraryMessage::FileSelected(Some(path)) => {
                 if let Some(format) = BookFormat::from_path(&path) {
-                    let mut meta = BookMetadata::new(path, format);
+                    let meta = BookMetadata::new(path.clone(), format);
                     if let Some(ref db) = self.db {
-                        if let Ok(id) = db.insert_or_update_book(&meta) {
-                            meta.id = Some(id);
-                            self.selected_book = Some(id);
-                            self.refresh();
-                            return Task::none();
+                        let _ = db.insert_or_update_book(&meta);
+                        let (series_title, chapter_num, ch_title) = parse_series_and_chapter(&path);
+                        let cover_path = extract_or_find_series_cover(&path, &series_title, None, db);
+                        if let Ok(s_id) = db.get_or_create_series(&series_title, None, cover_path.as_deref()) {
+                            let db_ch = DbChapter {
+                                id: None,
+                                series_id: s_id,
+                                title: ch_title,
+                                chapter_number: chapter_num,
+                                file_path: path,
+                                page_count: meta.total_pages,
+                                current_page: 0,
+                                is_read: false,
+                            };
+                            let _ = db.insert_or_update_chapter(&db_ch);
+                            self.active_series_detail = Some(s_id);
                         }
+                        self.refresh();
                     }
-
-                    let fallback_id = meta.id.unwrap_or_else(|| (self.books.len() + 1) as i64);
-                    meta.id = Some(fallback_id);
-                    self.selected_book = Some(fallback_id);
-                    self.books.push(meta);
                 }
                 Task::none()
             }
@@ -392,6 +406,9 @@ impl Library {
                 Task::none()
             }
             LibraryMessage::RefreshLibrary => {
+                if let Some(ref db) = self.db {
+                    let _ = db.prune_missing_files();
+                }
                 self.refresh();
                 Task::none()
             }
@@ -474,8 +491,24 @@ impl Library {
             }
             LibraryMessage::ConfirmDelete => {
                 if let Some(pending) = self.pending_delete.take() {
+                    self.active_context_menu = None;
+                    self.selected_book = None;
+                    self.hovered_book = None;
+
                     match pending {
                         PendingDelete::SeriesFromDisk { series_id, title: _ } => {
+                            // Capture cached cover path from in-memory state and drop UI handles first
+                            let cached_cover = self
+                                .series_list
+                                .iter()
+                                .find(|s| s.series.id == Some(series_id))
+                                .and_then(|s| s.series.cover_path.clone());
+
+                            self.series_list.retain(|s| s.series.id != Some(series_id));
+                            if self.active_series_detail == Some(series_id) {
+                                self.active_series_detail = None;
+                            }
+
                             if let Some(ref db) = self.db {
                                 if let Ok(chapters) = db.get_series_chapters(series_id) {
                                     let mut series_dir: Option<PathBuf> = None;
@@ -486,26 +519,33 @@ impl Library {
                                         let _ = std::fs::remove_file(&ch.file_path);
                                     }
                                     if let Some(dir) = series_dir {
-                                        let local_cover = dir.join("cover.jpg");
-                                        let _ = std::fs::remove_file(local_cover);
+                                        let _ = std::fs::remove_file(dir.join("cover.jpg"));
+                                        let _ = std::fs::remove_file(dir.join("cover.png"));
                                         if dir.exists() {
                                             let _ = std::fs::remove_dir(&dir);
                                         }
                                     }
-                                    let cover_png = db.covers_dir().join(format!("{series_id}.png"));
-                                    let cover_jpg = db.covers_dir().join(format!("{series_id}.jpg"));
-                                    let _ = std::fs::remove_file(cover_png);
-                                    let _ = std::fs::remove_file(cover_jpg);
+                                    if let Some(ref cp) = cached_cover {
+                                        if cp.starts_with(db.covers_dir()) {
+                                            let _ = std::fs::remove_file(cp);
+                                        }
+                                    }
+                                    let _ = std::fs::remove_file(db.covers_dir().join(format!("{series_id}.png")));
+                                    let _ = std::fs::remove_file(db.covers_dir().join(format!("{series_id}.jpg")));
 
                                     let _ = db.remove_series(series_id);
                                 }
                             }
-                            if self.active_series_detail == Some(series_id) {
-                                self.active_series_detail = None;
-                            }
                             self.refresh();
                         }
                         PendingDelete::Chapter { chapter_id, title: _, file_path } => {
+                            // Remove immediately from active in-memory state
+                            for s in &mut self.series_list {
+                                s.chapters.retain(|c| c.id != Some(chapter_id));
+                            }
+                            self.series_list.retain(|s| !s.chapters.is_empty());
+                            self.books.retain(|b| b.path != file_path);
+
                             let _ = std::fs::remove_file(&file_path);
                             if let Some(ref db) = self.db {
                                 if let Ok(Some(s_id)) = db.delete_chapter(chapter_id) {
@@ -558,11 +598,12 @@ impl Library {
                         Task::none()
                     }
                     ContextMenuAction::RemoveSeriesFromDb(s_id) => {
+                        self.series_list.retain(|s| s.series.id != Some(s_id));
+                        if self.active_series_detail == Some(s_id) {
+                            self.active_series_detail = None;
+                        }
                         if let Some(ref db) = self.db {
                             let _ = db.remove_series(s_id);
-                            if self.active_series_detail == Some(s_id) {
-                                self.active_series_detail = None;
-                            }
                             self.refresh();
                         }
                         Task::none()
@@ -591,11 +632,7 @@ impl Library {
     }
 
     fn total_pages(&self) -> usize {
-        let total_items = if !self.series_list.is_empty() {
-            self.filtered_series().len()
-        } else {
-            self.filtered_books().len()
-        };
+        let total_items = self.filtered_series().len();
         if total_items == 0 {
             1
         } else {
@@ -662,70 +699,40 @@ impl Library {
         stack(layers).into()
     }
 
-    /// Renders the main library poster grid view.
+    /// Renders the main library poster grid view strictly from grouped `series` rows.
     fn render_grid_view(&self) -> Element<'_, LibraryMessage> {
         let stats_bar = self.render_floating_stats_bar();
-        let use_series = !self.series_list.is_empty();
         let total_pages = self.total_pages();
 
-        let content: Element<'_, LibraryMessage> = if use_series {
-            let filtered = self.filtered_series();
-            if filtered.is_empty() {
-                render_empty_state(!self.search_query.trim().is_empty(), &self.search_query)
-            } else {
-                let start = self.current_page * self.page_size;
-                let page_items = filtered
-                    .into_iter()
-                    .skip(start)
-                    .take(self.page_size);
-
-                let mut grid = row![].spacing(12);
-                for series in page_items {
-                    let s_id = series.series.id.unwrap_or(0);
-                    let is_hovered = self.hovered_book == Some(s_id);
-                    let card = manga_card::view_series_card_with_delete(
-                        series,
-                        is_hovered,
-                        LibraryMessage::SeriesSelected(s_id),
-                        Some(LibraryMessage::RequestDeleteSeries(s_id)),
-                    );
-                    let interactive_card = mouse_area(card)
-                        .on_right_press(LibraryMessage::ShowSeriesContextMenu(s_id));
-                    grid = grid.push(interactive_card);
-                }
-
-                container(grid.wrap())
-                    .width(Length::Fill)
-                    .padding([12, 16])
-                    .into()
-            }
+        let filtered = self.filtered_series();
+        let content: Element<'_, LibraryMessage> = if filtered.is_empty() {
+            render_empty_state(!self.search_query.trim().is_empty(), &self.search_query)
         } else {
-            let filtered = self.filtered_books();
-            if filtered.is_empty() {
-                render_empty_state(!self.search_query.trim().is_empty(), &self.search_query)
-            } else {
-                let start = self.current_page * self.page_size;
-                let page_items = filtered
-                    .into_iter()
-                    .skip(start)
-                    .take(self.page_size);
+            let start = self.current_page * self.page_size;
+            let page_items = filtered
+                .into_iter()
+                .skip(start)
+                .take(self.page_size);
 
-                let mut grid = row![].spacing(12);
-                for book in page_items {
-                    let is_hovered = self.hovered_book == book.id;
-                    let card = manga_card::view_local_card(
-                        book,
-                        is_hovered,
-                        LibraryMessage::CardAction,
-                    );
-                    grid = grid.push(card);
-                }
-
-                container(grid.wrap())
-                    .width(Length::Fill)
-                    .padding([12, 16])
-                    .into()
+            let mut grid = row![].spacing(12);
+            for series in page_items {
+                let s_id = series.series.id.unwrap_or(0);
+                let is_hovered = self.hovered_book == Some(s_id);
+                let card = manga_card::view_series_card_with_delete(
+                    series,
+                    is_hovered,
+                    LibraryMessage::SeriesSelected(s_id),
+                    Some(LibraryMessage::RequestDeleteSeries(s_id)),
+                );
+                let interactive_card = mouse_area(card)
+                    .on_right_press(LibraryMessage::ShowSeriesContextMenu(s_id));
+                grid = grid.push(interactive_card);
             }
+
+            container(grid.wrap())
+                .width(Length::Fill)
+                .padding([12, 16])
+                .into()
         };
 
         let pagination_bar = self.render_pagination_bar(total_pages);
@@ -1006,21 +1013,9 @@ impl Library {
 
     /// Floating Centered Top Stats/Filter Bar
     fn render_floating_stats_bar(&self) -> Element<'_, LibraryMessage> {
-        let total_count = if !self.series_list.is_empty() {
-            self.series_list.len()
-        } else {
-            self.books.len()
-        };
-        let favorites_count = if !self.series_list.is_empty() {
-            self.series_list.iter().filter(|s| s.series.is_favorite).count()
-        } else {
-            self.books.iter().filter(|b| b.is_favorite).count()
-        };
-        let total_chapters: usize = if !self.series_list.is_empty() {
-            self.series_list.iter().map(|s| s.chapters.len()).sum()
-        } else {
-            self.books.len()
-        };
+        let total_count = self.series_list.len();
+        let favorites_count = self.series_list.iter().filter(|s| s.series.is_favorite).count();
+        let total_chapters: usize = self.series_list.iter().map(|s| s.chapters.len()).sum();
 
         let search_input = text_input("Search library...", &self.search_query)
             .on_input(LibraryMessage::SearchChanged)
@@ -1220,8 +1215,21 @@ fn render_empty_state<'a>(is_search: bool, query: &str) -> Element<'a, LibraryMe
         .into()
 }
 
-/// Helper to extract series name and chapter number from filename or directory
+fn is_generic_root_folder(folder_name: &str) -> bool {
+    matches!(
+        folder_name.trim().to_ascii_lowercase().as_str(),
+        "" | "downloads" | "solstice" | "manga" | "comics" | "books" | "library" | "novels"
+    )
+}
+
+/// Helper to extract normalized series name, chapter number, and chapter stem from a file path.
 pub fn parse_series_and_chapter(file_path: &Path) -> (String, f64, String) {
+    parse_series_and_chapter_in_root(file_path, None)
+}
+
+/// Extracts normalized series name and chapter number, treating `root_dir` as a library container
+/// rather than a series folder when files live directly inside `root_dir`.
+pub fn parse_series_and_chapter_in_root(file_path: &Path, root_dir: Option<&Path>) -> (String, f64, String) {
     let parent_dir = file_path.parent();
     let parent_name = parent_dir
         .and_then(|p| p.file_name())
@@ -1236,49 +1244,87 @@ pub fn parse_series_and_chapter(file_path: &Path) -> (String, f64, String) {
         .trim();
 
     let mut chapter_num = 1.0;
-    let mut series_name = if !parent_name.is_empty() && parent_name != "Downloads" && parent_name != "solstice" {
-        parent_name.to_string()
-    } else {
-        stem.to_string()
-    };
-
     let stem_lower = stem.to_lowercase();
     if let Some(pos) = stem_lower.find("ch.") {
         let after = stem_lower[pos + 3..].trim();
         let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         if let Ok(num) = num_str.parse::<f64>() {
             chapter_num = num;
-            if series_name == stem {
-                series_name = stem[..pos].trim().trim_end_matches('-').trim().to_string();
-            }
         }
     } else if let Some(pos) = stem_lower.find("chapter") {
         let after = stem_lower[pos + 7..].trim();
         let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         if let Ok(num) = num_str.parse::<f64>() {
             chapter_num = num;
-            if series_name == stem {
-                series_name = stem[..pos].trim().trim_end_matches('-').trim().to_string();
-            }
+        }
+    } else if let Some(pos) = stem_lower.find("vol.") {
+        let after = stem_lower[pos + 4..].trim();
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(num) = num_str.parse::<f64>() {
+            chapter_num = num;
         }
     } else if let Some(pos) = stem_lower.rfind(" - ") {
         let after = stem_lower[pos + 3..].trim();
         let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         if let Ok(num) = num_str.parse::<f64>() {
             chapter_num = num;
-            if series_name == stem {
-                series_name = stem[..pos].trim().to_string();
+        }
+    }
+
+    let is_at_scan_root = root_dir.is_some_and(|r| parent_dir == Some(r));
+    let normalized_stem = crate::db::normalize_series_title(stem);
+
+    // If the file sits directly in a library root or generic folder, prefer normalized filename
+    let raw_series = if !is_at_scan_root && !is_generic_root_folder(parent_name) {
+        parent_name.to_string()
+    } else if !normalized_stem.is_empty() {
+        normalized_stem
+    } else {
+        stem.to_string()
+    };
+
+    let series_name = crate::db::normalize_series_title(&raw_series);
+    let final_series = if series_name.trim().is_empty() {
+        stem.to_string()
+    } else {
+        series_name
+    };
+
+    (final_series, chapter_num, stem.to_string())
+}
+
+/// Finds a per-series folder cover (`cover.jpg`/`cover.png`) or extracts page 1 into deterministic cache.
+fn extract_or_find_series_cover(
+    book_path: &Path,
+    series_title: &str,
+    root_dir: Option<&Path>,
+    database: &Database,
+) -> Option<PathBuf> {
+    if let Some(parent) = book_path.parent() {
+        let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_at_root = root_dir.is_some_and(|r| r == parent);
+        if !is_at_root && !is_generic_root_folder(parent_name) {
+            let jpg = parent.join("cover.jpg");
+            let png = parent.join("cover.png");
+            if jpg.exists() {
+                return Some(jpg);
+            } else if png.exists() {
+                return Some(png);
             }
         }
     }
 
-    if series_name.trim().is_empty() {
-        series_name = stem.to_string();
+    if let Ok((container, _)) = formats::open_book(book_path) {
+        if let Ok(Some(bytes)) = container.load_cover_bytes() {
+            if let Ok(cover_path) = database.save_series_cover(series_title, None, &bytes) {
+                return Some(cover_path);
+            }
+        }
     }
-
-    (series_name, chapter_num, stem.to_string())
+    None
 }
 
+#[allow(dead_code)]
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| match c {
@@ -1302,43 +1348,23 @@ pub fn scan_directory(dir: &Path) -> Vec<BookMetadata> {
     found
 }
 
-/// Scans directory and persists books and series into SQLite
+/// Scans directory, prunes stale missing records, and persists grouped series/chapters into SQLite.
 pub fn scan_and_persist_directory(dir: &Path, db: Option<Database>) -> Vec<BookMetadata> {
     let mut scanned = scan_directory(dir);
     if let Some(ref database) = db {
+        let _ = database.prune_missing_files();
+
         for book in &mut scanned {
             if let Ok(id) = database.insert_or_update_book(book) {
                 book.id = Some(id);
             }
 
-            // Group into series and chapters
-            let (series_title, chapter_num, ch_title) = parse_series_and_chapter(&book.path);
+            // Group into canonical normalized series and chapters
+            let (series_title, chapter_num, ch_title) =
+                parse_series_and_chapter_in_root(&book.path, Some(dir));
 
-            let mut cover_path: Option<PathBuf> = None;
-            if let Some(parent) = book.path.parent() {
-                let jpg = parent.join("cover.jpg");
-                let png = parent.join("cover.png");
-                if jpg.exists() {
-                    cover_path = Some(jpg);
-                } else if png.exists() {
-                    cover_path = Some(png);
-                }
-            }
-
-            if cover_path.is_none() {
-                if let Ok((container, _)) = formats::open_book(&book.path) {
-                    if let Ok(Some(bytes)) = container.load_cover_bytes() {
-                        let covers_dir = database.covers_dir();
-                        let fallback_cover = covers_dir.join(format!("{}.jpg", sanitize_filename(&series_title)));
-                        if !fallback_cover.exists() {
-                            let _ = std::fs::write(&fallback_cover, bytes);
-                        }
-                        if fallback_cover.exists() {
-                            cover_path = Some(fallback_cover);
-                        }
-                    }
-                }
-            }
+            let cover_path =
+                extract_or_find_series_cover(&book.path, &series_title, Some(dir), database);
 
             if let Ok(s_id) = database.get_or_create_series(&series_title, None, cover_path.as_deref()) {
                 let db_ch = DbChapter {
