@@ -11,10 +11,6 @@
 
 *Obsidian celestial aesthetic • Direct online streaming • Offline CBZ packaging • Zero WebView overhead*
 
-[Features](#-key-features) • [Preview](#-preview) • [Controls & Shortcuts](#-controls--shortcuts) • [Architecture](#-architecture) • [Building](#-building-from-source)
-
-</div>
-
 ---
 
 ## ✨ Key Features
