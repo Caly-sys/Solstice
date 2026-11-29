@@ -49,13 +49,6 @@
 
 ---
 
-## 🚀 Quick Start
-
-### Running the Standalone Executable
-1. Download **`solstice.exe`** from the [Latest Release](https://github.com/Caly-sys/Solstice-sys/releases).
-2. Double-click `solstice.exe` to launch. No dependencies, runtimes, or command prompts required.
-
----
 
 ## ⌨️ Controls & Shortcuts
 
