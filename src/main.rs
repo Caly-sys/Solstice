@@ -169,6 +169,14 @@ impl std::fmt::Debug for AppMessage {
 // ============================================================================
 
 fn main() -> iced::Result {
+    let icon = {
+        let icon_bytes = include_bytes!("../assets/icon_256.png");
+        let img = image::load_from_memory(icon_bytes).expect("embedded icon must decode");
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+    };
+
     iced::application("✦ SOLSTICE ✦", SolsticeApp::update, SolsticeApp::view)
         .theme(SolsticeApp::theme)
         .subscription(SolsticeApp::subscription)
@@ -177,6 +185,7 @@ fn main() -> iced::Result {
             min_size: Some(iced::Size::new(900.0, 620.0)),
             decorations: false,
             resizable: true,
+            icon,
             ..Default::default()
         })
         .run_with(SolsticeApp::boot)
