@@ -1,6 +1,4 @@
-<div align="center">
 
-<img src="assets/logo.png" width="96" alt="Solstice Logo" />
 
 # Solstice
 
@@ -48,14 +46,6 @@
 - **Dynamic Dark / Light Themes**: Deep obsidian purple (`#0B0B14`) dark mode or crisp daylight (`#F8F7FC`) light mode with an instant one-click sidebar toggle.
 - **Embedded Vector Icons**: Crisp Lucide SVG vector icons compiled directly into the binary with dynamic theme tinting.
 - **Silent Native Desktop Experience**: Built with `#![windows_subsystem = "windows"]` and zero external WebView or runtime DLL dependencies.
-
----
-
-## 📸 Preview
-
-<div align="center">
-  <img src="assets/preview.png" alt="Solstice Browse View" width="100%" />
-</div>
 
 ---
 
