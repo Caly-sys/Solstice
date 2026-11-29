@@ -73,7 +73,6 @@ pub struct SolsticeApp {
     reading_direction: ReadingDirection,
     concurrent_downloads: usize,
     invert_arrow_keys: bool,
-    theme_mode: ui::theme::ThemeMode,
     cursor_position: iced::Point,
     window_size: iced::Size,
 }
@@ -185,7 +184,7 @@ fn main() -> iced::Result {
 
 impl SolsticeApp {
     pub fn theme(&self) -> Theme {
-        ui::theme::create_iced_theme(self.theme_mode)
+        ui::theme::create_iced_theme(ui::theme::ThemeMode::Dark)
     }
 
     pub fn boot() -> (Self, Task<AppMessage>) {
@@ -205,13 +204,6 @@ impl SolsticeApp {
         let source_registry = SourceRegistry::new();
         let library = Library::new(Some(db.clone()));
 
-        let theme_mode = db
-            .get_setting("theme_mode")
-            .ok()
-            .flatten()
-            .and_then(|s| ui::theme::ThemeMode::from_str_opt(&s))
-            .unwrap_or(ui::theme::ThemeMode::Dark);
-
         let invert_arrow_keys = db
             .get_setting("invert_arrow_keys")
             .ok()
@@ -222,7 +214,6 @@ impl SolsticeApp {
         let shell_state = ShellState {
             current_tab: NavTab::Home,
             favorites_count: library.series_list.iter().filter(|s| s.series.is_favorite).count(),
-            dark_mode: theme_mode.is_dark(),
             ..Default::default()
         };
 
@@ -252,7 +243,6 @@ impl SolsticeApp {
             reading_direction: ReadingDirection::RightToLeft,
             concurrent_downloads: 4,
             invert_arrow_keys,
-            theme_mode,
             cursor_position: iced::Point::ORIGIN,
             window_size: iced::Size::new(1320.0, 860.0),
         };
@@ -608,12 +598,6 @@ impl SolsticeApp {
                         Task::none()
                     }
                 }
-            }
-            ShellMessage::ToggleTheme => {
-                self.theme_mode = self.theme_mode.toggle();
-                self.shell_state.dark_mode = self.theme_mode.is_dark();
-                let _ = self.db.set_setting("theme_mode", self.theme_mode.as_str());
-                Task::none()
             }
             ShellMessage::MinimizeWindow => {
                 if let Some(id) = self.active_window_id {

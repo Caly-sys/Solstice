@@ -26,7 +26,6 @@ pub enum ShellModal {
 #[derive(Debug, Clone)]
 pub enum ShellMessage {
     TabSelected(NavTab),
-    ToggleTheme,
     OpenFolders,
     OpenAbout,
     CloseModal,
@@ -40,7 +39,6 @@ pub struct ShellState {
     pub current_tab: NavTab,
     pub favorites_count: usize,
     pub downloads_count: usize,
-    pub dark_mode: bool,
     pub active_modal: Option<ShellModal>,
     pub window_size: iced::Size,
 }
@@ -51,7 +49,6 @@ impl Default for ShellState {
             current_tab: NavTab::Library,
             favorites_count: 0,
             downloads_count: 0,
-            dark_mode: true,
             active_modal: None,
             window_size: iced::Size::new(1320.0, 860.0),
         }
@@ -421,23 +418,6 @@ fn render_left_rail<'a, Message: 'a + Clone + 'static>(
         0,
     );
 
-    let theme_icon = if state.dark_mode {
-        icons::icon_sun_colored(20.0, icons::COLOR_INACTIVE)
-    } else {
-        icons::icon_moon_colored(20.0, icons::COLOR_INACTIVE)
-    };
-    let theme_box = container(theme_icon)
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .center_x(Length::Fixed(40.0))
-        .center_y(Length::Fixed(40.0));
-    let btn_theme = button(theme_box)
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .style(theme::rail_button(false))
-        .padding(0)
-        .on_press(on_shell(ShellMessage::ToggleTheme));
-
     container(
         column![
             btn_home,
@@ -448,7 +428,6 @@ fn render_left_rail<'a, Message: 'a + Clone + 'static>(
             btn_history,
             Space::with_height(Length::Fill),
             btn_settings,
-            btn_theme,
         ]
         .spacing(8)
         .align_x(Alignment::Center)
