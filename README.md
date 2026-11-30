@@ -1,5 +1,4 @@
 
-=======
 <div align="center">
 
 <img src="assets/icon_256.png" alt="Solstice icon" width="96">
@@ -238,4 +237,3 @@ Solstice is an independent project and is not affiliated with MangaDex.
 ## License
 
 [MIT](LICENSE) © 2026 Caly-sys
->>>>>>> 1a3bc3b (Readme Update)
