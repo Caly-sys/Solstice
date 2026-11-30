@@ -19,6 +19,7 @@ use crate::ui::theme;
 pub enum SettingsMessage {
     PickDownloadDir,
     DownloadDirSelected(PathBuf),
+    DownloadDirCancelled,
     SetLanguage(String),
     SetReadingDirection(ReadingDirection),
     SetConcurrentDownloads(usize),
@@ -66,7 +67,7 @@ impl SettingsView {
                     if let Some(path) = res {
                         SettingsMessage::DownloadDirSelected(path)
                     } else {
-                        SettingsMessage::SetLanguage("".into())
+                        SettingsMessage::DownloadDirCancelled
                     }
                 },
             ),
@@ -75,6 +76,7 @@ impl SettingsView {
                 self.status_message = Some("Download directory updated".to_string());
                 Task::none()
             }
+            SettingsMessage::DownloadDirCancelled => Task::none(),
             SettingsMessage::SetLanguage(lang) => {
                 if !lang.is_empty() {
                     self.preferred_language = lang;

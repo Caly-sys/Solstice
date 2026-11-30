@@ -8,7 +8,7 @@ use iced::widget::{
     button, column, container, mouse_area, row, stack, text, Space,
 };
 use iced::widget::svg::Svg;
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::types::NavTab;
 use crate::ui::icons;
@@ -29,6 +29,7 @@ pub enum ShellMessage {
     OpenFolders,
     OpenAbout,
     CloseModal,
+    DismissError,
     MinimizeWindow,
     MaximizeWindow,
     CloseWindow,
@@ -40,6 +41,7 @@ pub struct ShellState {
     pub favorites_count: usize,
     pub downloads_count: usize,
     pub active_modal: Option<ShellModal>,
+    pub error_banner: Option<String>,
     pub window_size: iced::Size,
 }
 
@@ -50,6 +52,7 @@ impl Default for ShellState {
             favorites_count: 0,
             downloads_count: 0,
             active_modal: None,
+            error_banner: None,
             window_size: iced::Size::new(1320.0, 860.0),
         }
     }
@@ -64,9 +67,56 @@ pub fn view_shell<'a, Message: 'a + Clone + 'static>(
     let top_bar = render_top_bar(state, on_shell);
     let left_rail = render_left_rail(state, on_shell);
 
+    let main_content: Element<'a, Message> = if let Some(ref msg) = state.error_banner {
+        let banner = container(
+            row![
+                icons::icon_info_colored(15.0, theme::from_hex(0xFCA5A5)),
+                text(msg.as_str())
+                    .size(12)
+                    .color(theme::from_hex(0xFEE2E2)),
+                Space::with_width(Length::Fill),
+                button(text("Dismiss").size(12))
+                    .style(theme::danger_button)
+                    .padding([4, 10])
+                    .on_press(on_shell(ShellMessage::DismissError)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 14])
+        .style(|_t| container::Style {
+            background: Some(Background::Color(theme::from_hex_alpha(0xEF4444, 0.18))),
+            border: Border {
+                color: theme::from_hex_alpha(0xEF4444, 0.55),
+                width: 1.0,
+                radius: iced::border::Radius::from(theme::RADIUS_BUTTON),
+            },
+            text_color: Some(theme::TEXT_PRIMARY),
+            shadow: iced::Shadow::default(),
+        });
+
+        column![
+            container(banner).padding(iced::Padding {
+                top: 10.0,
+                bottom: 0.0,
+                left: 16.0,
+                right: 16.0,
+            }),
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        content
+    };
+
     let main_body = row![
         left_rail,
-        container(content)
+        container(main_content)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::deep_container),

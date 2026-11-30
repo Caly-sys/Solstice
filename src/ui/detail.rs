@@ -46,6 +46,11 @@ impl DetailView {
         }
     }
 
+    pub fn set_in_library(&mut self, in_library: bool) {
+        self.in_library = in_library;
+        self.detail.item.in_library = in_library;
+    }
+
     pub fn update(&mut self, message: DetailMessage) -> Task<DetailMessage> {
         match message {
             DetailMessage::ToggleLibrary => {

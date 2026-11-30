@@ -51,8 +51,8 @@ pub fn open_book<P: AsRef<Path>>(path: P) -> Result<(Box<dyn BookContainer>, Boo
     let container: Box<dyn BookContainer> = match format {
         BookFormat::Cbz => Box::new(cbz::CbzContainer::open(path_ref)?),
         BookFormat::Epub => Box::new(epub_format::EpubBookContainer::open(path_ref)?),
-        BookFormat::Cbr => Box::new(cbr::CbrContainer::open(path_ref)?),
-        BookFormat::Pdf => Box::new(pdf_format::PdfContainer::open(path_ref)?),
+        BookFormat::Cbr => anyhow::bail!("CBR/RAR archives are not yet supported — please convert to CBZ"),
+        BookFormat::Pdf => anyhow::bail!("PDF books are not yet supported"),
     };
 
     Ok((container, format))
@@ -77,8 +77,12 @@ mod tests {
         let path = temp.path().with_extension("cbr");
         std::fs::copy(temp.path(), &path)?;
 
-        let (container, format) = open_book(&path)?;
-        assert_eq!(format, BookFormat::Cbr);
+        match open_book(&path) {
+            Err(e) => assert!(e.to_string().contains("CBR/RAR archives are not yet supported")),
+            Ok(_) => panic!("Expected open_book to reject CBR format"),
+        }
+
+        let container = cbr::CbrContainer::open(&path)?;
         assert_eq!(container.page_count(), 0);
         assert!(!container.is_spread(0));
         assert!(container.toc().is_empty());
@@ -102,8 +106,12 @@ mod tests {
         let path = temp.path().with_extension("pdf");
         std::fs::copy(temp.path(), &path)?;
 
-        let (container, format) = open_book(&path)?;
-        assert_eq!(format, BookFormat::Pdf);
+        match open_book(&path) {
+            Err(e) => assert!(e.to_string().contains("PDF books are not yet supported")),
+            Ok(_) => panic!("Expected open_book to reject PDF format"),
+        }
+
+        let container = pdf_format::PdfContainer::open(&path)?;
         assert_eq!(container.page_count(), 0);
         assert!(!container.is_spread(0));
         assert!(container.toc().is_empty());

@@ -80,14 +80,34 @@ impl CbzContainer {
 
     /// Read raw entry bytes by internal file name.
     fn read_entry_bytes(&self, entry_name: &str) -> Result<Vec<u8>> {
+        const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+
         let mut archive = self.archive.lock()
             .map_err(|_| anyhow::anyhow!("ZipArchive mutex was poisoned"))?;
-        let mut file = archive.by_name(entry_name)
+        let file = archive.by_name(entry_name)
             .with_context(|| format!("Entry {:?} not found in CBZ archive", entry_name))?;
 
-        let mut data = Vec::with_capacity(file.size() as usize);
-        file.read_to_end(&mut data)
+        if file.size() > MAX_PAGE_BYTES {
+            anyhow::bail!(
+                "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
+                entry_name,
+                MAX_PAGE_BYTES
+            );
+        }
+
+        let mut data = Vec::with_capacity((file.size().min(MAX_PAGE_BYTES)) as usize);
+        file.take(MAX_PAGE_BYTES + 1)
+            .read_to_end(&mut data)
             .with_context(|| format!("Failed to read data for {:?}", entry_name))?;
+
+        if data.len() as u64 > MAX_PAGE_BYTES {
+            anyhow::bail!(
+                "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
+                entry_name,
+                MAX_PAGE_BYTES
+            );
+        }
+
         Ok(data)
     }
 }

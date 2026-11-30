@@ -366,7 +366,7 @@ impl Library {
                 async {
                     let handle = rfd::AsyncFileDialog::new()
                         .set_title("Open Manga or Comic Book")
-                        .add_filter("Manga & E-Books", &["cbz", "cbr", "epub", "pdf", "zip"])
+                        .add_filter("Manga & E-Books", &["cbz", "epub", "zip"])
                         .pick_file()
                         .await;
                     handle.map(|h| h.path().to_path_buf())
@@ -375,6 +375,9 @@ impl Library {
             ),
             LibraryMessage::FileSelected(Some(path)) => {
                 if let Some(format) = BookFormat::from_path(&path) {
+                    if !matches!(format, BookFormat::Cbz | BookFormat::Epub) {
+                        return Task::none();
+                    }
                     let meta = BookMetadata::new(path.clone(), format);
                     if let Some(ref db) = self.db {
                         let _ = db.insert_or_update_book(&meta);
@@ -519,10 +522,24 @@ impl Library {
                                         let _ = std::fs::remove_file(&ch.file_path);
                                     }
                                     if let Some(dir) = series_dir {
-                                        let _ = std::fs::remove_file(dir.join("cover.jpg"));
-                                        let _ = std::fs::remove_file(dir.join("cover.png"));
-                                        if dir.exists() {
-                                            let _ = std::fs::remove_dir(&dir);
+                                        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                        if !is_generic_root_folder(dir_name) && dir.exists() {
+                                            let has_other_files = std::fs::read_dir(&dir)
+                                                .map(|entries| {
+                                                    entries.filter_map(|e| e.ok()).any(|entry| {
+                                                        let name = entry
+                                                            .file_name()
+                                                            .to_string_lossy()
+                                                            .to_ascii_lowercase();
+                                                        name != "cover.jpg" && name != "cover.png"
+                                                    })
+                                                })
+                                                .unwrap_or(true);
+                                            if !has_other_files {
+                                                let _ = std::fs::remove_file(dir.join("cover.jpg"));
+                                                let _ = std::fs::remove_file(dir.join("cover.png"));
+                                                let _ = std::fs::remove_dir(&dir);
+                                            }
                                         }
                                     }
                                     if let Some(ref cp) = cached_cover {
@@ -1269,6 +1286,21 @@ pub fn parse_series_and_chapter_in_root(file_path: &Path, root_dir: Option<&Path
         if let Ok(num) = num_str.parse::<f64>() {
             chapter_num = num;
         }
+    } else if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        if let Ok(num) = stem.parse::<f64>() {
+            if num.is_finite() {
+                chapter_num = num;
+            }
+        }
+    } else if let Some((_, tail)) = stem.rsplit_once(char::is_whitespace) {
+        let tail = tail.trim();
+        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            if let Ok(num) = tail.parse::<f64>() {
+                if num.is_finite() {
+                    chapter_num = num;
+                }
+            }
+        }
     }
 
     let is_at_scan_root = root_dir.is_some_and(|r| parent_dir == Some(r));
@@ -1341,7 +1373,9 @@ pub fn scan_directory(dir: &Path) -> Vec<BookMetadata> {
         if entry.file_type().is_file() {
             let path = entry.into_path();
             if let Some(format) = BookFormat::from_path(&path) {
-                found.push(BookMetadata::new(path, format));
+                if matches!(format, BookFormat::Cbz | BookFormat::Epub) {
+                    found.push(BookMetadata::new(path, format));
+                }
             }
         }
     }

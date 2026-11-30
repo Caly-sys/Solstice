@@ -29,6 +29,7 @@ pub struct MangaDexProvider {
     client: reqwest::Client,
     base_url: String,
     cover_base_url: String,
+    preferred_language: std::sync::RwLock<String>,
     last_request: Arc<Mutex<Option<Instant>>>,
     min_request_interval: Duration,
 }
@@ -51,9 +52,28 @@ impl MangaDexProvider {
             client,
             base_url: api_base.trim_end_matches('/').to_string(),
             cover_base_url: format!("{}/covers", uploads_base.trim_end_matches('/')),
+            preferred_language: std::sync::RwLock::new("en".to_string()),
             last_request: Arc::new(Mutex::new(None)),
             min_request_interval: RATE_LIMIT_DELAY,
         }
+    }
+
+    /// Sets the preferred chapter language when no explicit language override is passed.
+    pub fn set_preferred_language(&self, lang: &str) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut guard) = self.preferred_language.write() {
+                *guard = trimmed.to_string();
+            }
+        }
+    }
+
+    /// Returns the currently configured preferred chapter language.
+    pub fn preferred_language(&self) -> String {
+        self.preferred_language
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| "en".to_string())
     }
 
     /// Sleep briefly if requests are sent faster than the allowed rate limit (200ms).
@@ -340,49 +360,72 @@ impl SourceProvider for MangaDexProvider {
 
     async fn get_manga_details(&self, manga_id: &str) -> Result<MangaDetail> {
         let item = self.fetch_single_manga(manga_id).await?;
-        let chapters = self
-            .get_chapters(manga_id, Some("en"))
-            .await
-            .unwrap_or_default();
+        let chapters = self.get_chapters(manga_id, None).await?;
 
         Ok(MangaDetail { item, chapters })
     }
 
     async fn get_chapters(&self, manga_id: &str, lang: Option<&str>) -> Result<Vec<ChapterItem>> {
-        self.rate_limit().await;
-
-        let language = lang.unwrap_or("en");
+        let language = lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.preferred_language());
         let url = format!("{}/manga/{}/feed", self.base_url, manga_id);
-        let params = [
-            ("limit", "100"),
-            ("translatedLanguage[]", language),
-            ("order[chapter]", "desc"),
-            ("contentRating[]", "safe"),
-            ("contentRating[]", "suggestive"),
-        ];
 
-        let response = self
-            .client
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .with_context(|| format!("Failed to fetch chapters for manga '{}'", manga_id))?;
+        let mut chapters = Vec::new();
+        let mut offset: usize = 0;
 
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("MangaDex API returned error for chapters feed of '{}'", manga_id))?;
+        loop {
+            if offset >= 2000 {
+                break;
+            }
 
-        let parsed: ChapterFeedResponse = response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse chapter feed JSON for manga '{}'", manga_id))?;
+            self.rate_limit().await;
 
-        let chapters = parsed
-            .data
-            .into_iter()
-            .map(|d| parse_chapter_data(d, manga_id))
-            .collect();
+            let offset_str = offset.to_string();
+            let params = [
+                ("limit", "100"),
+                ("offset", offset_str.as_str()),
+                ("translatedLanguage[]", language.as_str()),
+                ("order[chapter]", "asc"),
+                ("contentRating[]", "safe"),
+                ("contentRating[]", "suggestive"),
+            ];
+
+            let response = self
+                .client
+                .get(&url)
+                .query(&params)
+                .send()
+                .await
+                .with_context(|| format!("Failed to fetch chapters for manga '{}'", manga_id))?;
+
+            let response = response
+                .error_for_status()
+                .with_context(|| format!("MangaDex API returned error for chapters feed of '{}'", manga_id))?;
+
+            let parsed: ChapterFeedResponse = response
+                .json()
+                .await
+                .with_context(|| format!("Failed to parse chapter feed JSON for manga '{}'", manga_id))?;
+
+            let fetched_count = parsed.data.len();
+            let total = parsed.total.unwrap_or(0);
+
+            chapters.extend(
+                parsed
+                    .data
+                    .into_iter()
+                    .map(|d| parse_chapter_data(d, manga_id)),
+            );
+
+            if fetched_count < 100 || (total > 0 && offset + fetched_count >= total) {
+                break;
+            }
+
+            offset += 100;
+        }
 
         Ok(chapters)
     }
@@ -487,6 +530,8 @@ pub(crate) struct Relationship {
 pub(crate) struct ChapterFeedResponse {
     #[serde(default)]
     pub data: Vec<ChapterData>,
+    #[serde(default)]
+    pub total: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -688,15 +733,15 @@ pub(crate) fn parse_at_home_data(resp: AtHomeResponse) -> Vec<String> {
     };
 
     let hash = chapter.hash;
-    let files = if !chapter.data.is_empty() {
-        chapter.data
+    let (mode_path, files) = if !chapter.data.is_empty() {
+        ("data", chapter.data)
     } else {
-        chapter.data_saver
+        ("data-saver", chapter.data_saver)
     };
 
     files
         .into_iter()
-        .map(|filename| format!("{}/data/{}/{}", base_url, hash, filename))
+        .map(|filename| format!("{}/{}/{}/{}", base_url, mode_path, hash, filename))
         .collect()
 }
 
@@ -998,5 +1043,49 @@ pub(crate) mod tests {
             "Expected rate limiter to throttle requests, elapsed: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_parse_at_home_data_saver_fallback() {
+        let json = r#"{
+            "baseUrl": "https://uploads.mangadex.org/",
+            "chapter": {
+                "hash": "hash123",
+                "data": [],
+                "dataSaver": ["1.jpg", "2.jpg"]
+            }
+        }"#;
+        let parsed: AtHomeResponse = serde_json::from_str(json).expect("Should parse dataSaver response");
+        let urls = parse_at_home_data(parsed);
+        assert_eq!(
+            urls,
+            vec![
+                "https://uploads.mangadex.org/data-saver/hash123/1.jpg",
+                "https://uploads.mangadex.org/data-saver/hash123/2.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_preferred_language_accessors() {
+        let provider = MangaDexProvider::new();
+        assert_eq!(provider.preferred_language(), "en");
+
+        provider.set_preferred_language("  ja ");
+        assert_eq!(provider.preferred_language(), "ja");
+
+        provider.set_preferred_language("   ");
+        assert_eq!(provider.preferred_language(), "ja");
+    }
+
+    #[test]
+    fn test_chapter_feed_response_total_optional() {
+        let with_total: ChapterFeedResponse =
+            serde_json::from_str(SAMPLE_CHAPTER_FEED).expect("Should parse total");
+        assert_eq!(with_total.total, Some(3));
+
+        let without_total: ChapterFeedResponse =
+            serde_json::from_str(r#"{"data": []}"#).expect("Should parse without total");
+        assert_eq!(without_total.total, None);
     }
 }

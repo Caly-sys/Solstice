@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -14,8 +15,8 @@ use crate::db::Database;
 use crate::sources::SourceProvider;
 use crate::types::{BookFormat, BookMetadata, ChapterItem, DownloadStatus, DownloadTask};
 
-/// Concurrency limit for downloading page images within an active chapter.
-const MAX_CONCURRENT_PAGE_DOWNLOADS: usize = 4;
+/// Default concurrency limit for downloading page images within an active chapter.
+const DEFAULT_CONCURRENT_PAGE_DOWNLOADS: usize = 4;
 
 /// Internal shared state of the Downloader.
 struct DownloaderInner {
@@ -25,6 +26,7 @@ struct DownloaderInner {
     providers: Mutex<HashMap<String, Arc<dyn SourceProvider>>>,
     notify: Notify,
     client: reqwest::Client,
+    max_concurrent_pages: AtomicUsize,
 }
 
 /// Mihon-style Chapter Downloader and CBZ Packer.
@@ -42,13 +44,16 @@ impl Downloader {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let initial_tasks = db.load_download_tasks().unwrap_or_default();
+
         let inner = Arc::new(DownloaderInner {
             db,
             download_dir: Mutex::new(download_dir),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Mutex::new(initial_tasks),
             providers: Mutex::new(HashMap::new()),
             notify: Notify::new(),
             client,
+            max_concurrent_pages: AtomicUsize::new(DEFAULT_CONCURRENT_PAGE_DOWNLOADS),
         });
 
         let downloader = Self {
@@ -84,17 +89,25 @@ impl Downloader {
             .map_err(|e| anyhow::anyhow!("Providers lock poisoned: {e}"))?;
 
         if let Some(existing) = tasks.iter_mut().find(|t| t.id == chapter.id) {
-            match existing.status {
+            let task_to_persist = match existing.status {
                 DownloadStatus::Failed(_) | DownloadStatus::Paused => {
                     existing.status = DownloadStatus::Pending;
                     providers.insert(chapter.id.clone(), provider);
-                    self.inner.notify.notify_one();
+                    Some(existing.clone())
                 }
                 DownloadStatus::Completed
                 | DownloadStatus::Pending
                 | DownloadStatus::Downloading { .. } => {
                     // Already in queue or completed
+                    None
                 }
+            };
+            drop(tasks);
+            drop(providers);
+
+            if let Some(task) = task_to_persist {
+                let _ = self.inner.db.upsert_download_task(&task);
+                self.inner.notify.notify_one();
             }
             return Ok(());
         }
@@ -110,48 +123,67 @@ impl Downloader {
             status: DownloadStatus::Pending,
         };
 
-        tasks.push(task);
+        tasks.push(task.clone());
         providers.insert(chapter.id.clone(), provider);
         drop(tasks);
         drop(providers);
 
+        let _ = self.inner.db.upsert_download_task(&task);
         self.inner.notify.notify_one();
         Ok(())
     }
 
     /// Pauses an active or queued download task.
     pub fn pause(&self, task_id: &str) {
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
+        let updated = if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
                 match task.status {
                     DownloadStatus::Pending | DownloadStatus::Downloading { .. } => {
                         task.status = DownloadStatus::Paused;
+                        Some(task.clone())
                     }
-                    _ => {}
+                    _ => None,
                 }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(task) = updated {
+            let _ = self.inner.db.upsert_download_task(&task);
         }
     }
 
     /// Resumes a paused or failed download task.
     pub fn resume(&self, task_id: &str) {
-        let should_notify = if let Ok(mut tasks) = self.inner.tasks.lock() {
+        let resumed_task = if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
                 match task.status {
                     DownloadStatus::Paused | DownloadStatus::Failed(_) => {
                         task.status = DownloadStatus::Pending;
-                        true
+                        Some(task.clone())
                     }
-                    _ => false,
+                    _ => None,
                 }
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
 
-        if should_notify {
+        if let Some(task) = resumed_task {
+            if let Ok(mut providers) = self.inner.providers.lock() {
+                if !providers.contains_key(&task.chapter_id) {
+                    providers.entry(task.id.clone()).or_insert_with(|| {
+                        Arc::new(crate::sources::mangadex::MangaDexProvider::new())
+                            as Arc<dyn SourceProvider>
+                    });
+                }
+            }
+            let _ = self.inner.db.upsert_download_task(&task);
             self.inner.notify.notify_one();
         }
     }
@@ -164,6 +196,40 @@ impl Downloader {
         if let Ok(mut providers) = self.inner.providers.lock() {
             providers.remove(task_id);
         }
+        let _ = self.inner.db.remove_download_task(task_id);
+    }
+
+    /// Removes all completed download tasks from the queue and database.
+    pub fn clear_completed(&self) {
+        let completed_ids: Vec<String> = if let Ok(mut tasks) = self.inner.tasks.lock() {
+            let ids: Vec<String> = tasks
+                .iter()
+                .filter(|t| matches!(t.status, DownloadStatus::Completed))
+                .map(|t| t.id.clone())
+                .collect();
+            tasks.retain(|t| !matches!(t.status, DownloadStatus::Completed));
+            ids
+        } else {
+            Vec::new()
+        };
+
+        if !completed_ids.is_empty() {
+            if let Ok(mut providers) = self.inner.providers.lock() {
+                for id in &completed_ids {
+                    providers.remove(id);
+                }
+            }
+            for id in &completed_ids {
+                let _ = self.inner.db.remove_download_task(id);
+            }
+        }
+    }
+
+    /// Updates the maximum number of concurrent page downloads (clamped to `1..=8`).
+    pub fn set_concurrent_downloads(&self, limit: usize) {
+        self.inner
+            .max_concurrent_pages
+            .store(limit.clamp(1, 8), Ordering::Relaxed);
     }
 
     /// Returns a snapshot of all download tasks in queue order.
@@ -234,17 +300,14 @@ async fn worker_loop(inner: Arc<DownloaderInner>) {
                 Ok(guard) => guard,
                 Err(_) => break,
             };
-            providers.get(&task.id).cloned()
-        };
-
-        let Some(provider) = provider else {
-            set_task_status(
-                &inner,
-                &task.id,
-                DownloadStatus::Failed("Source provider not found for task".to_string()),
-            );
-            continue;
-        };
+            providers
+                .get(&task.id)
+                .or_else(|| providers.get(&task.chapter_id))
+                .cloned()
+        }
+        .unwrap_or_else(|| {
+            Arc::new(crate::sources::mangadex::MangaDexProvider::new()) as Arc<dyn SourceProvider>
+        });
 
         // Transition to Downloading { current_page: 0, total_pages: 0 }
         set_task_status(
@@ -256,17 +319,25 @@ async fn worker_loop(inner: Arc<DownloaderInner>) {
             },
         );
 
-        if let Err(err) = process_task(&inner, &mut task, provider).await {
-            let current = get_task_status(&inner, &task.id);
-            match current {
-                Some(DownloadStatus::Paused) => {
-                    // Task was intentionally paused; leave state as Paused
+        match process_task(&inner, &mut task, provider).await {
+            Ok(()) => {
+                if matches!(get_task_status(&inner, &task.id), Some(DownloadStatus::Paused)) {
+                    persist_task_if_present(&inner, &task.id);
                 }
-                None => {
-                    // Task was cancelled / removed; no state to update
-                }
-                _ => {
-                    set_task_status(&inner, &task.id, DownloadStatus::Failed(err.to_string()));
+            }
+            Err(err) => {
+                let current = get_task_status(&inner, &task.id);
+                match current {
+                    Some(DownloadStatus::Paused) => {
+                        // Task was intentionally paused; persist Paused state with latest progress
+                        persist_task_if_present(&inner, &task.id);
+                    }
+                    None => {
+                        // Task was cancelled / removed; no state to update
+                    }
+                    _ => {
+                        set_task_status(&inner, &task.id, DownloadStatus::Failed(err.to_string()));
+                    }
                 }
             }
         }
@@ -299,7 +370,11 @@ async fn process_task(
     set_task_progress(inner, &task.id, 0, total_pages);
 
     // 2. Concurrently download pages (bounded by semaphore)
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PAGE_DOWNLOADS));
+    let max_concurrent = inner
+        .max_concurrent_pages
+        .load(Ordering::Relaxed)
+        .clamp(1, 8);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     let mut join_set = tokio::task::JoinSet::new();
 
     for (page_idx, url) in urls.into_iter().enumerate() {
@@ -386,8 +461,12 @@ async fn process_task(
         if let Ok(details) = provider.get_manga_details(&task.manga_id).await {
             if !details.item.cover_url.is_empty() {
                 if let Ok(resp) = inner.client.get(&details.item.cover_url).send().await {
-                    if let Ok(bytes) = resp.bytes().await {
-                        let _ = std::fs::write(&series_cover_file, &bytes);
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() {
+                                let _ = std::fs::write(&series_cover_file, &bytes);
+                            }
+                        }
                     }
                 }
             }
@@ -403,7 +482,11 @@ async fn process_task(
         }
     }
 
-    let file_name = format!("Ch. {sanitized_chapter}.cbz");
+    let file_name = if task.chapter_number.trim().is_empty() || sanitized_chapter.trim().is_empty() {
+        format!("Ch. Oneshot ({}).cbz", sanitize_filename(&task.chapter_id))
+    } else {
+        format!("Ch. {sanitized_chapter}.cbz")
+    };
     let cbz_path = target_dir.join(&file_name);
     let temp_cbz_path = target_dir.join(format!(".tmp_{file_name}"));
 
@@ -544,10 +627,19 @@ pub fn sanitize_filename(name: &str) -> String {
 // ============================================================================
 
 fn set_task_status(inner: &DownloaderInner, task_id: &str, status: DownloadStatus) {
-    if let Ok(mut tasks) = inner.tasks.lock() {
+    let updated = if let Ok(mut tasks) = inner.tasks.lock() {
         if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
             task.status = status;
+            Some(task.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    if let Some(task) = updated {
+        let _ = inner.db.upsert_download_task(&task);
     }
 }
 
@@ -557,7 +649,7 @@ fn set_task_progress(
     downloaded_pages: usize,
     total_pages: usize,
 ) {
-    if let Ok(mut tasks) = inner.tasks.lock() {
+    let updated = if let Ok(mut tasks) = inner.tasks.lock() {
         if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
             task.downloaded_pages = downloaded_pages;
             task.total_pages = total_pages;
@@ -565,7 +657,30 @@ fn set_task_progress(
                 current_page: downloaded_pages,
                 total_pages,
             };
+            Some(task.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    if let Some(task) = updated {
+        if downloaded_pages == 0 || downloaded_pages == total_pages || downloaded_pages.is_multiple_of(5) {
+            let _ = inner.db.upsert_download_task(&task);
+        }
+    }
+}
+
+fn persist_task_if_present(inner: &DownloaderInner, task_id: &str) {
+    let snapshot = inner
+        .tasks
+        .lock()
+        .ok()
+        .and_then(|tasks| tasks.iter().find(|t| t.id == task_id).cloned());
+
+    if let Some(task) = snapshot {
+        let _ = inner.db.upsert_download_task(&task);
     }
 }
 
@@ -882,5 +997,200 @@ mod tests {
 
         // Verify cover thumbnail was saved
         assert!(books[0].cover_path.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_queue_persistence_and_clear_completed() {
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+
+        // Pre-seed an interrupted Downloading task and a Completed task in DB
+        let interrupted = DownloadTask {
+            id: "ch-interrupted".to_string(),
+            manga_id: "m-1".to_string(),
+            manga_title: "Test Series".to_string(),
+            chapter_id: "ch-interrupted".to_string(),
+            chapter_number: "1".to_string(),
+            total_pages: 10,
+            downloaded_pages: 4,
+            status: DownloadStatus::Downloading {
+                current_page: 4,
+                total_pages: 10,
+            },
+        };
+        let done = DownloadTask {
+            id: "ch-done".to_string(),
+            manga_id: "m-1".to_string(),
+            manga_title: "Test Series".to_string(),
+            chapter_id: "ch-done".to_string(),
+            chapter_number: "2".to_string(),
+            total_pages: 5,
+            downloaded_pages: 5,
+            status: DownloadStatus::Completed,
+        };
+        db.upsert_download_task(&interrupted).unwrap();
+        db.upsert_download_task(&done).unwrap();
+
+        let downloader = Downloader::new(db.clone(), temp_dir.path().to_path_buf());
+        let loaded = downloader.get_tasks();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "ch-interrupted");
+        assert_eq!(loaded[0].status, DownloadStatus::Paused);
+        assert_eq!(loaded[1].id, "ch-done");
+        assert_eq!(loaded[1].status, DownloadStatus::Completed);
+
+        downloader.clear_completed();
+        let remaining = downloader.get_tasks();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "ch-interrupted");
+
+        let persisted = db.load_download_tasks().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "ch-interrupted");
+    }
+
+    #[tokio::test]
+    async fn test_set_concurrent_downloads_clamped() {
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+
+        assert_eq!(
+            downloader.inner.max_concurrent_pages.load(Ordering::Relaxed),
+            4
+        );
+        downloader.set_concurrent_downloads(0);
+        assert_eq!(
+            downloader.inner.max_concurrent_pages.load(Ordering::Relaxed),
+            1
+        );
+        downloader.set_concurrent_downloads(6);
+        assert_eq!(
+            downloader.inner.max_concurrent_pages.load(Ordering::Relaxed),
+            6
+        );
+        downloader.set_concurrent_downloads(99);
+        assert_eq!(
+            downloader.inner.max_concurrent_pages.load(Ordering::Relaxed),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oneshot_filename_and_cover_404_ignored() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Cover404Provider {
+            page_url: String,
+            cover_url: String,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceProvider for Cover404Provider {
+            fn name(&self) -> &'static str {
+                "Cover404Provider"
+            }
+            async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
+                Ok(MangaDetail {
+                    item: MangaItem {
+                        id: manga_id.to_string(),
+                        source: "mock".to_string(),
+                        title: "Oneshot Manga".to_string(),
+                        author: None,
+                        cover_url: self.cover_url.clone(),
+                        description: "".to_string(),
+                        status: "completed".to_string(),
+                        tags: vec![],
+                        latest_chapter: None,
+                        in_library: false,
+                    },
+                    chapters: vec![],
+                })
+            }
+            async fn get_chapters(
+                &self,
+                _manga_id: &str,
+                _lang: Option<&str>,
+            ) -> anyhow::Result<Vec<ChapterItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
+                Ok(vec![self.page_url.clone()])
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener failed");
+        let local_addr = listener.local_addr().expect("local addr failed");
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /cover.jpg") {
+                        let body = b"<html>404 Not Found</html>";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let body = b"\x89PNG\r\n\x1a\nValidPage";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+
+        let provider = Arc::new(Cover404Provider {
+            page_url: format!("http://{}/page1.png", local_addr),
+            cover_url: format!("http://{}/cover.jpg", local_addr),
+        });
+
+        let ch = sample_chapter("ch-oneshot-1", "");
+        downloader
+            .enqueue("manga-oneshot", "Oneshot Manga", &ch, provider)
+            .expect("enqueue failed");
+
+        let mut completed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Some(t) = downloader.get_tasks().iter().find(|t| t.id == "ch-oneshot-1") {
+                if t.status == DownloadStatus::Completed {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(completed, "Oneshot task did not complete in time");
+
+        let series_dir = temp_dir.path().join("Oneshot Manga");
+        let expected_cbz = series_dir.join("Ch. Oneshot (ch-oneshot-1).cbz");
+        assert!(expected_cbz.exists(), "Oneshot CBZ filename mismatch");
+
+        let cover_bytes = std::fs::read(series_dir.join("cover.jpg")).expect("cover fallback missing");
+        assert_eq!(cover_bytes, b"\x89PNG\r\n\x1a\nValidPage");
     }
 }

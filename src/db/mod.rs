@@ -4,7 +4,7 @@ use directories::ProjectDirs;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{BookFormat, BookMetadata};
+use crate::types::{BookFormat, BookMetadata, DownloadStatus, DownloadTask};
 
 /// Bookmark entry attached to a book and page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +23,21 @@ pub struct ReadingHistoryEntry {
     pub book_id: i64,
     pub page_index: usize,
     pub timestamp: i64,
+}
+
+/// Reading history record for an online manga chapter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnlineHistoryEntry {
+    pub id: i64,
+    pub manga_id: String,
+    pub manga_title: String,
+    pub cover_url: String,
+    pub chapter_id: String,
+    pub chapter_number: String,
+    pub chapter_title: String,
+    pub page_index: usize,
+    pub total_pages: usize,
+    pub updated_at: i64,
 }
 
 /// Series entity representing a grouped manga, comic, or novel title.
@@ -214,24 +229,21 @@ impl Database {
             }
         }
 
-        // Insert or update on conflict by unique path
+        // Insert or update on conflict by unique path (preserve reading progress & favorite state)
         let id: i64 = conn.query_row(
             "INSERT INTO books (
                  path, title, format, total_pages, last_page,
                  progress_percent, cover_path, created_at, updated_at,
-                 is_favorite, unread_count
+                 is_favorite, unread_count, is_missing
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
              ON CONFLICT(path) DO UPDATE SET
                  title = excluded.title,
                  format = excluded.format,
-                 total_pages = excluded.total_pages,
-                 last_page = excluded.last_page,
-                 progress_percent = excluded.progress_percent,
+                 total_pages = CASE WHEN excluded.total_pages > 0 THEN excluded.total_pages ELSE books.total_pages END,
                  cover_path = COALESCE(excluded.cover_path, books.cover_path),
                  updated_at = excluded.updated_at,
-                 is_favorite = excluded.is_favorite,
-                 unread_count = excluded.unread_count
+                 is_missing = 0
              RETURNING id",
             params![
                 path_str,
@@ -315,7 +327,7 @@ impl Database {
                             progress_percent, cover_path, created_at, updated_at,
                             is_favorite, unread_count
                      FROM books
-                     WHERE title LIKE ?1 OR path LIKE ?1
+                     WHERE (title LIKE ?1 OR path LIKE ?1) AND is_missing = 0
                      ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map(params![pattern], row_to_book)?;
@@ -331,6 +343,7 @@ impl Database {
                             progress_percent, cover_path, created_at, updated_at,
                             is_favorite, unread_count
                      FROM books
+                     WHERE is_missing = 0
                      ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map([], row_to_book)?;
@@ -725,6 +738,7 @@ impl Database {
     }
 
     /// Inserts or updates a chapter record attached to a series.
+    /// Preserves `current_page` and `is_read` on conflict, and returns the real chapter `id`.
     pub fn insert_or_update_chapter(&self, ch: &DbChapter) -> anyhow::Result<i64> {
         let conn = self
             .conn
@@ -734,20 +748,18 @@ impl Database {
         let path_str = ch.file_path.to_str().unwrap_or_default();
         let is_read_int = if ch.is_read { 1 } else { 0 };
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = now_secs();
 
-        conn.execute(
-            "INSERT INTO chapters (series_id, title, chapter_number, file_path, page_count, current_page, is_read)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        let ch_id: i64 = conn.query_row(
+            "INSERT INTO chapters (series_id, title, chapter_number, file_path, page_count, current_page, is_read, is_missing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
              ON CONFLICT(file_path) DO UPDATE SET
+                 series_id = excluded.series_id,
                  title = excluded.title,
                  chapter_number = excluded.chapter_number,
-                 page_count = excluded.page_count,
-                 current_page = excluded.current_page,
-                 is_read = excluded.is_read",
+                 page_count = CASE WHEN excluded.page_count > 0 THEN excluded.page_count ELSE chapters.page_count END,
+                 is_missing = 0
+             RETURNING id",
             params![
                 ch.series_id,
                 ch.title,
@@ -757,9 +769,8 @@ impl Database {
                 ch.current_page as i64,
                 is_read_int,
             ],
+            |row| row.get(0),
         )?;
-
-        let ch_id = conn.last_insert_rowid();
 
         // Bump series updated_at
         let _ = conn.execute(
@@ -770,25 +781,16 @@ impl Database {
         Ok(ch_id)
     }
 
-    /// Lists all series with their attached chapters.
+    /// Lists all series with their attached non-missing chapters.
     pub fn list_series(&self, query: Option<&str>) -> anyhow::Result<Vec<SeriesWithChapters>> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        let mut series_sql = "SELECT id, title, source_id, cover_path, is_favorite, updated_at FROM series".to_string();
-        if let Some(q) = query {
-            if !q.trim().is_empty() {
-                series_sql.push_str(" WHERE title LIKE '%");
-                series_sql.push_str(&q.replace('\'', "''"));
-                series_sql.push_str("%'");
-            }
-        }
-        series_sql.push_str(" ORDER BY updated_at DESC, id DESC");
+        let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
 
-        let mut stmt = conn.prepare(&series_sql)?;
-        let series_rows = stmt.query_map([], |row| {
+        let map_series_row = |row: &rusqlite::Row| -> rusqlite::Result<Series> {
             let id: i64 = row.get(0)?;
             let title: String = row.get(1)?;
             let source_id: Option<String> = row.get(2)?;
@@ -804,12 +806,40 @@ impl Database {
                 is_favorite: is_favorite == 1,
                 updated_at,
             })
-        })?;
+        };
 
-        let mut all_series = Vec::new();
-        for item in series_rows {
-            all_series.push(item?);
-        }
+        let all_series: Vec<Series> = match trimmed_query {
+            Some(q) => {
+                let pattern = format!("%{q}%");
+                let mut stmt = conn.prepare(
+                    "SELECT id, title, source_id, cover_path, is_favorite, updated_at
+                     FROM series
+                     WHERE title LIKE ?1
+                       AND EXISTS (SELECT 1 FROM chapters c WHERE c.series_id = series.id AND c.is_missing = 0)
+                     ORDER BY updated_at DESC, id DESC",
+                )?;
+                let rows = stmt.query_map(params![pattern], map_series_row)?;
+                let mut list = Vec::new();
+                for item in rows {
+                    list.push(item?);
+                }
+                list
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, title, source_id, cover_path, is_favorite, updated_at
+                     FROM series
+                     WHERE EXISTS (SELECT 1 FROM chapters c WHERE c.series_id = series.id AND c.is_missing = 0)
+                     ORDER BY updated_at DESC, id DESC",
+                )?;
+                let rows = stmt.query_map([], map_series_row)?;
+                let mut list = Vec::new();
+                for item in rows {
+                    list.push(item?);
+                }
+                list
+            }
+        };
 
         let mut result = Vec::with_capacity(all_series.len());
         for s in all_series {
@@ -817,7 +847,7 @@ impl Database {
             let mut ch_stmt = conn.prepare(
                 "SELECT id, series_id, title, chapter_number, file_path, page_count, current_page, is_read
                  FROM chapters
-                 WHERE series_id = ?1
+                 WHERE series_id = ?1 AND is_missing = 0
                  ORDER BY chapter_number ASC, id ASC",
             )?;
 
@@ -857,7 +887,7 @@ impl Database {
         Ok(result)
     }
 
-    /// Returns all chapters for a specific series, sorted by chapter number ascending.
+    /// Returns all non-missing chapters for a specific series, sorted by chapter number ascending.
     pub fn get_series_chapters(&self, series_id: i64) -> anyhow::Result<Vec<DbChapter>> {
         let conn = self
             .conn
@@ -867,7 +897,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, series_id, title, chapter_number, file_path, page_count, current_page, is_read
              FROM chapters
-             WHERE series_id = ?1
+             WHERE series_id = ?1 AND is_missing = 0
              ORDER BY chapter_number ASC, id ASC",
         )?;
 
@@ -1084,8 +1114,9 @@ impl Database {
         Ok(deleted_series)
     }
 
-    /// Prunes any `chapters` rows whose `file_path` no longer exists on disk,
-    /// cleans matching legacy `books` rows, and deletes any `series` rows with 0 remaining chapters.
+    /// Marks any `chapters` and `books` rows whose files no longer exist on disk as `is_missing = 1`
+    /// without destroying reading history, bookmarks, or chapter progress, and restores `is_missing = 0`
+    /// if missing files reappear on disk.
     pub fn prune_missing_files(&self) -> anyhow::Result<usize> {
         let mut conn = self
             .conn
@@ -1093,43 +1124,482 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
         let tx = conn.transaction()?;
-        let mut pruned = 0usize;
+        let mut marked_missing = 0usize;
 
-        let chapters_rows: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare("SELECT id, file_path FROM chapters")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let chapters_rows: Vec<(i64, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, file_path, is_missing FROM chapters")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             rows.filter_map(Result::ok).collect()
         };
 
-        for (ch_id, fp) in chapters_rows {
+        for (ch_id, fp, is_missing) in chapters_rows {
             if !Path::new(&fp).exists() {
-                tx.execute("DELETE FROM chapters WHERE id = ?1", params![ch_id])?;
-                tx.execute("DELETE FROM books WHERE path = ?1", params![fp])?;
-                pruned += 1;
+                if is_missing == 0 {
+                    tx.execute("UPDATE chapters SET is_missing = 1 WHERE id = ?1", params![ch_id])?;
+                    marked_missing += 1;
+                }
+            } else if is_missing != 0 {
+                tx.execute("UPDATE chapters SET is_missing = 0 WHERE id = ?1", params![ch_id])?;
             }
         }
 
-        let book_rows: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare("SELECT id, path FROM books")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let book_rows: Vec<(i64, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, path, is_missing FROM books")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             rows.filter_map(Result::ok).collect()
         };
 
-        for (b_id, path_str) in book_rows {
+        for (b_id, path_str, is_missing) in book_rows {
             if !Path::new(&path_str).exists() {
-                tx.execute("DELETE FROM books WHERE id = ?1", params![b_id])?;
-                pruned += 1;
+                if is_missing == 0 {
+                    tx.execute("UPDATE books SET is_missing = 1 WHERE id = ?1", params![b_id])?;
+                    marked_missing += 1;
+                }
+            } else if is_missing != 0 {
+                tx.execute("UPDATE books SET is_missing = 0 WHERE id = ?1", params![b_id])?;
             }
         }
-
-        let removed_series = tx.execute(
-            "DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM chapters WHERE chapters.series_id = series.id)",
-            [],
-        )?;
-        pruned += removed_series;
 
         tx.commit()?;
-        Ok(pruned)
+        Ok(marked_missing)
+    }
+
+    /// Sets or clears library membership (`in_library`) for a series identified by `source_id`
+    /// or normalized `title`. Returns the resulting `in_library` boolean.
+    pub fn set_series_in_library(
+        &self,
+        source_id: &str,
+        title: &str,
+        cover_path: Option<&Path>,
+        in_library: bool,
+    ) -> anyhow::Result<bool> {
+        let trimmed_source = source_id.trim();
+        let normalized = normalize_series_title(title);
+        let effective_title = if normalized.is_empty() {
+            title.trim().to_string()
+        } else {
+            normalized
+        };
+
+        if in_library {
+            let src_opt = if trimmed_source.is_empty() {
+                None
+            } else {
+                Some(trimmed_source)
+            };
+            let series_id = self.get_or_create_series(&effective_title, src_opt, cover_path)?;
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+            let now = now_secs();
+            conn.execute(
+                "UPDATE series SET in_library = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, series_id],
+            )?;
+            return Ok(true);
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let now = now_secs();
+        if !trimmed_source.is_empty() {
+            conn.execute(
+                "UPDATE series SET in_library = 0, updated_at = ?1
+                 WHERE source_id = ?2 OR LOWER(title) = LOWER(?3)",
+                params![now, trimmed_source, effective_title],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE series SET in_library = 0, updated_at = ?1
+                 WHERE LOWER(title) = LOWER(?2)",
+                params![now, effective_title],
+            )?;
+        }
+        Ok(false)
+    }
+
+    /// Updates `in_library` by series ID.
+    pub fn set_series_in_library_by_id(&self, series_id: i64, in_library: bool) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let val = if in_library { 1 } else { 0 };
+        conn.execute(
+            "UPDATE series SET in_library = ?1 WHERE id = ?2",
+            params![val, series_id],
+        )?;
+        Ok(())
+    }
+
+    /// Checks whether a series is currently marked `in_library` (or favorited).
+    pub fn is_series_in_library(&self, source_id: &str, title: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let trimmed_source = source_id.trim();
+        let normalized = normalize_series_title(title);
+        let effective_title = if normalized.is_empty() {
+            title.trim().to_string()
+        } else {
+            normalized
+        };
+
+        let found: Option<i64> = if !trimmed_source.is_empty() {
+            conn.query_row(
+                "SELECT CASE WHEN in_library = 1 THEN 1 ELSE 0 END
+                 FROM series
+                 WHERE source_id = ?1 OR LOWER(title) = LOWER(?2)
+                 LIMIT 1",
+                params![trimmed_source, effective_title],
+                |row| row.get(0),
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT CASE WHEN in_library = 1 THEN 1 ELSE 0 END
+                 FROM series
+                 WHERE LOWER(title) = LOWER(?1)
+                 LIMIT 1",
+                params![effective_title],
+                |row| row.get(0),
+            )
+            .ok()
+        };
+
+        Ok(found == Some(1))
+    }
+
+    /// Lists all series marked `is_favorite = 1` or `in_library = 1`, along with their
+    /// non-missing chapters.
+    pub fn list_favorite_series(&self) -> anyhow::Result<Vec<SeriesWithChapters>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, title, source_id, cover_path, is_favorite, updated_at
+             FROM series
+             WHERE is_favorite = 1 OR in_library = 1
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+
+        let series_rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let title: String = row.get(1)?;
+            let source_id: Option<String> = row.get(2)?;
+            let cover_path_str: Option<String> = row.get(3)?;
+            let is_favorite: i64 = row.get(4)?;
+            let updated_at: i64 = row.get(5)?;
+
+            Ok(Series {
+                id: Some(id),
+                title,
+                source_id,
+                cover_path: cover_path_str.map(PathBuf::from),
+                is_favorite: is_favorite == 1,
+                updated_at,
+            })
+        })?;
+
+        let mut all_series = Vec::new();
+        for item in series_rows {
+            all_series.push(item?);
+        }
+
+        let mut result = Vec::with_capacity(all_series.len());
+        for s in all_series {
+            let s_id = s.id.unwrap_or(0);
+            let mut ch_stmt = conn.prepare(
+                "SELECT id, series_id, title, chapter_number, file_path, page_count, current_page, is_read
+                 FROM chapters
+                 WHERE series_id = ?1 AND is_missing = 0
+                 ORDER BY chapter_number ASC, id ASC",
+            )?;
+
+            let ch_rows = ch_stmt.query_map(params![s_id], |row| {
+                let id: i64 = row.get(0)?;
+                let series_id: i64 = row.get(1)?;
+                let title: String = row.get(2)?;
+                let chapter_number: f64 = row.get(3)?;
+                let file_path_str: String = row.get(4)?;
+                let page_count: i64 = row.get(5)?;
+                let current_page: i64 = row.get(6)?;
+                let is_read: i64 = row.get(7)?;
+
+                Ok(DbChapter {
+                    id: Some(id),
+                    series_id,
+                    title,
+                    chapter_number,
+                    file_path: PathBuf::from(file_path_str),
+                    page_count: page_count.max(0) as usize,
+                    current_page: current_page.max(0) as usize,
+                    is_read: is_read == 1,
+                })
+            })?;
+
+            let mut chapters = Vec::new();
+            for ch in ch_rows {
+                chapters.push(ch?);
+            }
+
+            result.push(SeriesWithChapters {
+                series: s,
+                chapters,
+            });
+        }
+
+        Ok(result)
+    }
+
+    /// Inserts or updates online reading progress for a chapter.
+    pub fn upsert_online_history(&self, entry: &OnlineHistoryEntry) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let updated_at = if entry.updated_at == 0 {
+            now_secs()
+        } else {
+            entry.updated_at
+        };
+
+        conn.execute(
+            "INSERT INTO online_reading_history (
+                 manga_id, manga_title, cover_url, chapter_id,
+                 chapter_number, chapter_title, page_index, total_pages, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(chapter_id) DO UPDATE SET
+                 manga_id = excluded.manga_id,
+                 manga_title = excluded.manga_title,
+                 cover_url = excluded.cover_url,
+                 chapter_number = excluded.chapter_number,
+                 chapter_title = excluded.chapter_title,
+                 page_index = excluded.page_index,
+                 total_pages = excluded.total_pages,
+                 updated_at = excluded.updated_at",
+            params![
+                entry.manga_id,
+                entry.manga_title,
+                entry.cover_url,
+                entry.chapter_id,
+                entry.chapter_number,
+                entry.chapter_title,
+                entry.page_index as i64,
+                entry.total_pages as i64,
+                updated_at,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Lists recent online reading history entries, most recent first.
+    pub fn list_online_history(&self, limit: usize) -> anyhow::Result<Vec<OnlineHistoryEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, manga_id, manga_title, cover_url, chapter_id,
+                    chapter_number, chapter_title, page_index, total_pages, updated_at
+             FROM online_reading_history
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let page_index: i64 = row.get(7)?;
+            let total_pages: i64 = row.get(8)?;
+            Ok(OnlineHistoryEntry {
+                id: row.get(0)?,
+                manga_id: row.get(1)?,
+                manga_title: row.get(2)?,
+                cover_url: row.get(3)?,
+                chapter_id: row.get(4)?,
+                chapter_number: row.get(5)?,
+                chapter_title: row.get(6)?,
+                page_index: page_index.max(0) as usize,
+                total_pages: total_pages.max(0) as usize,
+                updated_at: row.get(9)?,
+            })
+        })?;
+
+        let mut entries = Vec::new();
+        for item in rows {
+            entries.push(item?);
+        }
+        Ok(entries)
+    }
+
+    /// Fetches saved reading progress for a specific online chapter ID.
+    pub fn get_online_chapter_progress(
+        &self,
+        chapter_id: &str,
+    ) -> anyhow::Result<Option<OnlineHistoryEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, manga_id, manga_title, cover_url, chapter_id,
+                    chapter_number, chapter_title, page_index, total_pages, updated_at
+             FROM online_reading_history
+             WHERE chapter_id = ?1",
+        )?;
+
+        let mut rows = stmt.query(params![chapter_id])?;
+        if let Some(row) = rows.next()? {
+            let page_index: i64 = row.get(7)?;
+            let total_pages: i64 = row.get(8)?;
+            Ok(Some(OnlineHistoryEntry {
+                id: row.get(0)?,
+                manga_id: row.get(1)?,
+                manga_title: row.get(2)?,
+                cover_url: row.get(3)?,
+                chapter_id: row.get(4)?,
+                chapter_number: row.get(5)?,
+                chapter_title: row.get(6)?,
+                page_index: page_index.max(0) as usize,
+                total_pages: total_pages.max(0) as usize,
+                updated_at: row.get(9)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persists or updates a download task in the `download_queue` table.
+    pub fn upsert_download_task(&self, task: &DownloadTask) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let now = now_secs();
+        let (status_kind, status_error): (&str, Option<&str>) = match &task.status {
+            DownloadStatus::Pending => ("Pending", None),
+            DownloadStatus::Downloading { .. } => ("Downloading", None),
+            DownloadStatus::Completed => ("Completed", None),
+            DownloadStatus::Failed(err) => ("Failed", Some(err.as_str())),
+            DownloadStatus::Paused => ("Paused", None),
+        };
+
+        conn.execute(
+            "INSERT INTO download_queue (
+                 id, manga_id, manga_title, chapter_id, chapter_number,
+                 total_pages, downloaded_pages, status_kind, status_error,
+                 created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                 manga_id = excluded.manga_id,
+                 manga_title = excluded.manga_title,
+                 chapter_id = excluded.chapter_id,
+                 chapter_number = excluded.chapter_number,
+                 total_pages = excluded.total_pages,
+                 downloaded_pages = excluded.downloaded_pages,
+                 status_kind = excluded.status_kind,
+                 status_error = excluded.status_error,
+                 updated_at = excluded.updated_at",
+            params![
+                task.id,
+                task.manga_id,
+                task.manga_title,
+                task.chapter_id,
+                task.chapter_number,
+                task.total_pages as i64,
+                task.downloaded_pages as i64,
+                status_kind,
+                status_error,
+                now,
+                now,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Removes a download task from the `download_queue` table.
+    pub fn remove_download_task(&self, task_id: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        conn.execute("DELETE FROM download_queue WHERE id = ?1", params![task_id])?;
+        Ok(())
+    }
+
+    /// Loads persisted download tasks in queue order. Any task that was interrupted while
+    /// `Downloading` is restored as `Paused`.
+    pub fn load_download_tasks(&self) -> anyhow::Result<Vec<DownloadTask>> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE download_queue SET status_kind = 'Paused' WHERE status_kind = 'Downloading'",
+            [],
+        )?;
+
+        let tasks: Vec<DownloadTask> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, manga_id, manga_title, chapter_id, chapter_number,
+                        total_pages, downloaded_pages, status_kind, status_error
+                 FROM download_queue
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+
+            let rows = stmt.query_map([], |row| {
+                let total_pages: i64 = row.get(5)?;
+                let downloaded_pages: i64 = row.get(6)?;
+                let status_kind: String = row.get(7)?;
+                let status_error: Option<String> = row.get(8)?;
+
+                let status = match status_kind.as_str() {
+                    "Pending" => DownloadStatus::Pending,
+                    "Completed" => DownloadStatus::Completed,
+                    "Failed" => DownloadStatus::Failed(
+                        status_error.unwrap_or_else(|| "Download failed".to_string()),
+                    ),
+                    _ => DownloadStatus::Paused,
+                };
+
+                Ok(DownloadTask {
+                    id: row.get(0)?,
+                    manga_id: row.get(1)?,
+                    manga_title: row.get(2)?,
+                    chapter_id: row.get(3)?,
+                    chapter_number: row.get(4)?,
+                    total_pages: total_pages.max(0) as usize,
+                    downloaded_pages: downloaded_pages.max(0) as usize,
+                    status,
+                })
+            })?;
+
+            let mut list = Vec::new();
+            for item in rows {
+                list.push(item?);
+            }
+            list
+        };
+
+        tx.commit()?;
+        Ok(tasks)
     }
 
     /// One-time startup migration:
@@ -1326,7 +1796,8 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              is_favorite INTEGER NOT NULL DEFAULT 0,
-             unread_count INTEGER NOT NULL DEFAULT 0
+             unread_count INTEGER NOT NULL DEFAULT 0,
+             is_missing INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS reading_history (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1349,6 +1820,7 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
              source_id TEXT,
              cover_path TEXT,
              is_favorite INTEGER NOT NULL DEFAULT 0,
+             in_library INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS chapters (
@@ -1360,23 +1832,53 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
              page_count INTEGER NOT NULL DEFAULT 0,
              current_page INTEGER NOT NULL DEFAULT 0,
              is_read INTEGER NOT NULL DEFAULT 0,
+             is_missing INTEGER NOT NULL DEFAULT 0,
              FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
          );
          CREATE TABLE IF NOT EXISTS app_settings (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS online_reading_history (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             manga_id TEXT NOT NULL,
+             manga_title TEXT NOT NULL,
+             cover_url TEXT NOT NULL DEFAULT '',
+             chapter_id TEXT NOT NULL UNIQUE,
+             chapter_number TEXT NOT NULL DEFAULT '',
+             chapter_title TEXT NOT NULL DEFAULT '',
+             page_index INTEGER NOT NULL DEFAULT 0,
+             total_pages INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS download_queue (
+             id TEXT PRIMARY KEY,
+             manga_id TEXT NOT NULL,
+             manga_title TEXT NOT NULL,
+             chapter_id TEXT NOT NULL UNIQUE,
+             chapter_number TEXT NOT NULL,
+             total_pages INTEGER NOT NULL DEFAULT 0,
+             downloaded_pages INTEGER NOT NULL DEFAULT 0,
+             status_kind TEXT NOT NULL,
+             status_error TEXT,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
          CREATE INDEX IF NOT EXISTS idx_books_path ON books(path);
          CREATE INDEX IF NOT EXISTS idx_reading_history_book ON reading_history(book_id);
          CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id);
          CREATE INDEX IF NOT EXISTS idx_series_title ON series(title);
          CREATE INDEX IF NOT EXISTS idx_chapters_series ON chapters(series_id);
-         CREATE INDEX IF NOT EXISTS idx_chapters_file_path ON chapters(file_path);",
+         CREATE INDEX IF NOT EXISTS idx_chapters_file_path ON chapters(file_path);
+         CREATE INDEX IF NOT EXISTS idx_online_history_updated ON online_reading_history(updated_at DESC);",
     )?;
 
     // Safe migration for existing schemas
     let _ = conn.execute("ALTER TABLE books ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE books ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE books ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE series ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE chapters ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
 
     Ok(())
 }

@@ -165,9 +165,11 @@ pub struct MangaReader {
     pub current_page: usize,
     pub spread_mode: SpreadMode,
     pub direction: ReadingDirection,
+    pub invert_arrow_keys: bool,
     pub zoom_mode: ZoomMode,
     pub show_osd: bool,
     pub current_pages_data: Vec<PageData>,
+    cached_handles: std::collections::HashMap<usize, image::Handle>,
     pub chapter_info: Option<StreamChapterInfo>,
     pub local_chapter_info: Option<LocalChapterInfo>,
     pub is_fullscreen: bool,
@@ -204,13 +206,31 @@ impl MangaReader {
             current_page: safe_current_page,
             spread_mode: SpreadMode::Single,
             direction: ReadingDirection::RightToLeft, // RTL default for manga!
+            invert_arrow_keys: false,
             zoom_mode: ZoomMode::FitPage,
             show_osd: true,
             current_pages_data: Vec::new(),
+            cached_handles: std::collections::HashMap::new(),
             chapter_info: None,
             local_chapter_info: None,
             is_fullscreen: false,
         }
+    }
+
+    /// Apply user reader settings (reading direction and arrow-key inversion).
+    pub fn apply_settings(&mut self, direction: ReadingDirection, invert_arrow_keys: bool) {
+        self.direction = direction;
+        self.invert_arrow_keys = invert_arrow_keys;
+    }
+
+    /// Builder variant to attach user reader settings during construction.
+    pub fn with_settings(
+        mut self,
+        direction: ReadingDirection,
+        invert_arrow_keys: bool,
+    ) -> Self {
+        self.apply_settings(direction, invert_arrow_keys);
+        self
     }
 
     /// Attaches streaming chapter information for online reading navigation.
@@ -311,6 +331,8 @@ impl MangaReader {
                 // Handled by application container/router
             }
             MangaMessage::PageLoaded(page) => {
+                let handle = image::Handle::from_bytes(page.raw_bytes.to_vec());
+                self.cached_handles.insert(page.page_index, handle);
                 self.current_pages_data
                     .retain(|p| p.page_index != page.page_index);
                 self.current_pages_data.push(page);
@@ -386,10 +408,22 @@ impl MangaReader {
         match self.spread_mode {
             SpreadMode::Single => 1,
             SpreadMode::Double | SpreadMode::AutoSpread => {
-                if self.current_page >= 2 {
-                    2
-                } else {
+                if self.current_page == 0 {
+                    0
+                } else if self.current_page == 1 {
                     1
+                } else {
+                    let prev1_spread = self
+                        .page_data_for(self.current_page - 1)
+                        .is_some_and(|p| p.is_spread);
+                    let prev2_spread = self
+                        .page_data_for(self.current_page - 2)
+                        .is_some_and(|p| p.is_spread);
+                    if prev1_spread || prev2_spread {
+                        1
+                    } else {
+                        2
+                    }
                 }
             }
         }
@@ -413,6 +447,8 @@ impl MangaReader {
         let max_idx = self.current_page + 6;
         self.current_pages_data
             .retain(|p| p.page_index >= min_idx && p.page_index <= max_idx);
+        self.cached_handles
+            .retain(|idx, _| *idx >= min_idx && *idx <= max_idx);
     }
 
     /// Render a single page image or celestial placeholder.
@@ -420,7 +456,11 @@ impl MangaReader {
         let is_scrollable = matches!(self.zoom_mode, ZoomMode::FitWidth | ZoomMode::Original);
 
         if let Some(data) = self.page_data_for(page_index) {
-            let handle = image::Handle::from_bytes(data.raw_bytes.to_vec());
+            let handle = self
+                .cached_handles
+                .get(&page_index)
+                .cloned()
+                .unwrap_or_else(|| image::Handle::from_bytes(data.raw_bytes.to_vec()));
             let img = image(handle);
 
             let img_widget: Element<'_, MangaMessage> = match self.zoom_mode {
@@ -908,5 +948,102 @@ impl MangaReader {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_page(index: usize, is_spread: bool) -> PageData {
+        let (w, h) = if is_spread { (2000, 1200) } else { (800, 1200) };
+        PageData::new(index, w, h, vec![0x89, 0x50, 0x4E, 0x47])
+    }
+
+    #[test]
+    fn cached_handles_populated_and_pruned() {
+        let mut reader = MangaReader::new(1, 20, 0);
+        for idx in 0..=6 {
+            let _ = reader.update(MangaMessage::PageLoaded(sample_page(idx, false)));
+            assert!(reader.cached_handles.contains_key(&idx));
+        }
+        assert_eq!(reader.cached_handles.len(), 7);
+
+        // Jump to page 10 -> retains [6..=16], pruning 0..=5
+        let _ = reader.update(MangaMessage::GoToPage(10));
+        for idx in 0..=5 {
+            assert!(!reader.cached_handles.contains_key(&idx));
+            assert!(reader.page_data_for(idx).is_none());
+        }
+        assert!(reader.cached_handles.contains_key(&6));
+        assert_eq!(reader.cached_handles.len(), 1);
+    }
+
+    #[test]
+    fn step_size_backward_respects_wide_spreads() {
+        let mut reader = MangaReader::new(1, 10, 0);
+        reader.spread_mode = SpreadMode::AutoSpread;
+
+        // Pages: 0 (normal), 1 (normal), 2 (wide spread), 3 (normal), 4 (normal)
+        for &(idx, spread) in &[(0, false), (1, false), (2, true), (3, false), (4, false)] {
+            let _ = reader.update(MangaMessage::PageLoaded(sample_page(idx, spread)));
+        }
+
+        // At page 0 -> 0
+        assert_eq!(reader.step_size_backward(), 0);
+
+        // At page 1 -> 1
+        let _ = reader.update(MangaMessage::GoToPage(1));
+        assert_eq!(reader.step_size_backward(), 1);
+
+        // At page 2 (wide spread; pages 0,1 normal) -> 2
+        let _ = reader.update(MangaMessage::GoToPage(2));
+        assert_eq!(reader.step_size_backward(), 2);
+
+        // At page 3 (prev1 = page 2 is wide spread) -> 1 (lands cleanly on spread 2)
+        let _ = reader.update(MangaMessage::GoToPage(3));
+        assert_eq!(reader.step_size_backward(), 1);
+        let _ = reader.update(MangaMessage::PrevPage);
+        assert_eq!(reader.current_page, 2);
+
+        // At page 4 (prev2 = page 2 is wide spread) -> 1 (steps to 3, then 2)
+        let _ = reader.update(MangaMessage::GoToPage(4));
+        assert_eq!(reader.step_size_backward(), 1);
+        let _ = reader.update(MangaMessage::PrevPage);
+        assert_eq!(reader.current_page, 3);
+        let _ = reader.update(MangaMessage::PrevPage);
+        assert_eq!(reader.current_page, 2);
+
+        // Single mode always steps back by 1
+        reader.spread_mode = SpreadMode::Single;
+        let _ = reader.update(MangaMessage::GoToPage(4));
+        assert_eq!(reader.step_size_backward(), 1);
+    }
+
+    #[test]
+    fn is_at_end_handles_wide_spread_at_penultimate_page() {
+        let mut reader = MangaReader::new(1, 5, 3);
+        reader.spread_mode = SpreadMode::AutoSpread;
+        let _ = reader.update(MangaMessage::PageLoaded(sample_page(3, true)));
+        let _ = reader.update(MangaMessage::PageLoaded(sample_page(4, false)));
+
+        // Page 3 is a wide spread, so page 4 is not shown yet
+        assert!(!reader.is_at_end());
+
+        let _ = reader.update(MangaMessage::NextPage);
+        assert_eq!(reader.current_page, 4);
+        assert!(reader.is_at_end());
+    }
+
+    #[test]
+    fn apply_and_with_settings_update_fields() {
+        let mut reader = MangaReader::new(1, 5, 0)
+            .with_settings(ReadingDirection::LeftToRight, true);
+        assert_eq!(reader.direction, ReadingDirection::LeftToRight);
+        assert!(reader.invert_arrow_keys);
+
+        reader.apply_settings(ReadingDirection::RightToLeft, false);
+        assert_eq!(reader.direction, ReadingDirection::RightToLeft);
+        assert!(!reader.invert_arrow_keys);
     }
 }

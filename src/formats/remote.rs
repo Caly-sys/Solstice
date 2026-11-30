@@ -106,13 +106,15 @@ impl RemoteChapterContainer {
 
         let base_url = data.base_url.trim_end_matches('/');
         let hash = chapter_data.hash;
-        let file_list = if data_saver && !chapter_data.data_saver.is_empty() {
-            chapter_data.data_saver
+        let (mode_path, file_list) = if data_saver && !chapter_data.data_saver.is_empty() {
+            ("data-saver", chapter_data.data_saver)
+        } else if !chapter_data.data.is_empty() {
+            ("data", chapter_data.data)
+        } else if !chapter_data.data_saver.is_empty() {
+            ("data-saver", chapter_data.data_saver)
         } else {
-            chapter_data.data
+            ("data", chapter_data.data)
         };
-
-        let mode_path = if data_saver { "data-saver" } else { "data" };
 
         let urls: Vec<String> = file_list
             .into_iter()
