@@ -1,84 +1,144 @@
+Solstice
 
+A desktop manga and comic reader and downloader, written in Rust.
 
-# Solstice
+Rust Iced Show Image
 
-**A high-performance, pure-Rust desktop reader and downloader for Manga, Comics, and Light Novels.**
+</div>
 
-[![Rust](https://img.shields.io/badge/edition-Rust%202021-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
-[![GUI](https://img.shields.io/badge/GUI-Iced%200.13-blue.svg?style=flat-square)](https://github.com/iced-rs/iced)
-[![Source](https://img.shields.io/badge/Source-MangaDex%20v5-purple.svg?style=flat-square)](https://api.mangadex.org)
-[![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
+Solstice lets you browse MangaDex, read chapters online, download them as CBZ files, and read your local collection. It is a native app built with Iced, with no WebView.
 
-*Obsidian celestial aesthetic • Direct online streaming • Offline CBZ packaging • Zero WebView overhead*
+[!WARNING] Solstice is in early development (v0.2.0). Adding a folder or file again resets its reading progress, and opening the Library removes entries whose files are missing (for example, on an unplugged drive). See Known issues.
 
----
+Features
 
-## ✨ Key Features
+Online
 
-### 📖 High-Performance Reader Canvas
-- **Smart Double-Spread Rendering**: Intelligently renders portrait pages side-by-side while automatically expanding wide double-page spreads across the full viewport.
-- **Bi-Directional Reading**: Full support for Japanese Right-to-Left (RTL) manga flow and Western Left-to-Right (LTR) comics.
-- **Sliding-Window LRU Pipeline**: Asynchronous background prefetcher decodes upcoming pages (`[current - 2 ..= current + 3]`) into memory ahead of time for instantaneous page turns.
-- **Fluid Zoom Modes**: Supports **Fit Page**, **Fit Width**, **Fit Height**, and **100% Pixel Original** view modes.
-- **EPUB & Novel Reading**: Native EPUB reader with Table of Contents extraction, responsive font size scaling, and clean typography.
+Browse popular and latest titles, or search MangaDex
+Read chapters without saving the pages to disk
+Download single or multiple chapters as .cbz
+Pause, resume, and cancel downloads
 
-### 🌐 Modular Online Streaming (Zero-Disk Footprint)
-- **Instant Online Reading**: Click any chapter in a series detail view to stream pages directly into memory via `RemoteChapterContainer` without writing temporary archives to disk.
-- **Extensible `SourceProvider` Trait**: Built around a modular source abstraction with **MangaDex v5** (including `at-home` streaming, metadata resolution, and language filtering) out of the box.
-- **Rate-Limit Aware & Self-Healing**: Semaphore-governed requests (max 3 concurrent page fetches) respect API limits and automatically refresh expired image tokens on HTTP 404/410 responses.
+Library
 
-### ⚡ Mihon-Style Chapter Downloader
-- **Automatic CBZ Packaging**: Concurrently fetches pages, verifies byte integrity, and packages chapters into clean `.cbz` archives (`<Series Title>/Ch. <num>.cbz`).
-- **Background Queue Management**: Pause, resume, retry failed downloads, and clear completed tasks.
-- **Automatic Series Indexing**: Immediately indexes downloaded titles and chapters into the local SQLite library with cached cover art.
+Import a folder, grouped into series
+Search, filter to unread series, and track chapter progress
+Right-click a series or chapter for more actions, including delete
 
-### 🗃️ Unified Local Library
-- **Hierarchical Series Grouping**: Organizes local and downloaded `.cbz`, `.cbr`, `.epub`, and `.pdf` files into grouped series cards with cover thumbnails and chapter progress counts.
-- **Right-Click Context Menu**: Pinpoint series management—toggle favorites, mark chapters as read/unread, open folders in your file manager, or cleanly delete from disk and SQLite.
-- **Safe Filesystem Operations**: Releases open archive handles before removal and ensures non-empty parent directories are never recursively deleted.
+Reader
 
-### 🎨 Celestial Obsidian Aesthetic
-- **Custom Frameless Title Bar**: Integrated 38px frameless window with native dragging, online source status indicator, and custom minimize, maximize/restore, and close controls.
-- **Dynamic Dark / Light Themes**: Deep obsidian purple (`#0B0B14`) dark mode or crisp daylight (`#F8F7FC`) light mode with an instant one-click sidebar toggle.
-- **Embedded Vector Icons**: Crisp Lucide SVG vector icons compiled directly into the binary with dynamic theme tinting.
-- **Silent Native Desktop Experience**: Built with `#![windows_subsystem = "windows"]` and zero external WebView or runtime DLL dependencies.
+Single page, double page, and auto-spread layouts
+Right-to-left and left-to-right reading
+Fit page, fit width, fit height, and 100% zoom
+Page scrubber, chapter navigation, and fullscreen
+Format support
+Format	Status
+CBZ, ZIP	Supported (JPEG, PNG, WebP, and GIF pages)
+EPUB	Partial: files are imported, but don't yet open in the EPUB reader
+CBR, RAR	Not supported yet (files may appear in the library)
+PDF	Not supported yet (files may appear in the library)
+Getting started
+Requirements
+A recent stable Rust toolchain, installed with rustup
+A C compiler, used to build the bundled SQLite
+Windows (primary target): the Microsoft C++ Build Tools
+Linux: an XDG desktop portal, used for file dialogs
+Build and run
+bash
+git clone https://github.com/Caly-sys/Solstice.git
+cd Solstice
+cargo run --release
 
----
+The compiled program is in target/release/ (solstice.exe on Windows).
 
-## ⌨️ Controls & Shortcuts
+Usage
+Reading online
+Open Home and pick a title, or search for one.
+Select a chapter to read it, or download it.
+Follow your queue in Downloads.
 
-| Action | Primary Shortcut | Alternative / Vim |
-| :--- | :--- | :--- |
-| **Next Page** | `Right Arrow` | `D`, `S`, `J`, `Space`, `Enter`, `Page Down` |
-| **Previous Page** | `Left Arrow` | `A`, `W`, `K`, `Shift + Space`, `Backspace`, `Page Up` |
-| **Next Chapter** | `End` | `N`, `]` |
-| **Previous Chapter** | `Home` | `P`, `[` |
-| **Single Page View** | `1` | — |
-| **Double Page View** | `2` | — |
-| **Reverse Reading Direction** | `R` | Reader HUD toggle |
-| **Toggle OSD / Controls HUD** | `O` | `H`, Left Click on Canvas |
-| **Toggle Fullscreen** | `F11` | `F` |
-| **Exit Reader / Back** | `Escape` | Header Back Button |
+Online browsing currently shows English chapters and titles rated safe or suggestive.
 
-> **Note on Arrow Keys:** You can invert horizontal arrow key behavior in **Settings** (`Invert Arrow Key Navigation`) to match your preferred reading orientation.
+Adding local files
 
----
+Click Folders in the top bar and choose a directory. This layout groups most reliably:
 
-## 🛠️ Architecture
+text
+Manga/
+├── Series A/
+│   ├── Ch. 1.cbz
+│   └── Ch. 2.cbz
+└── Series B/
+    ├── Ch. 1.cbz
+    └── Ch. 2.cbz
+The folder name becomes the series title.
+Files placed directly in the selected folder are grouped by file name instead.
+Chapter numbers are read from Ch. N, Chapter N, Vol. N, or Title - N. Other names are treated as chapter 1.
+Keyboard shortcuts
+Action	Keys
+Next page	→ ↓ Page Down Space Enter D S J
+Previous page	← ↑ Page Up Shift+Space Backspace A W K
+Next chapter	End N ]
+Previous chapter	Home P [
+Single / double page	1 / 2
+Switch reading direction	R
+Show or hide controls	O H, or click the page
+Fullscreen	F11 F
+Leave fullscreen, or close the reader	Esc
 
-```text
-Solstice Architecture
-├── src/main.rs             # Application entrypoint & Windows subsystem configuration
-├── src/ui/                 # Iced UI components & views
-│   ├── shell.rs            # Custom frameless titlebar, rail navigation, modals
-│   ├── manga.rs            # High-performance canvas manga viewer & HUD
-│   ├── epub.rs             # EPUB flow-layout reader & TOC drawer
-│   ├── browse.rs           # Online source popular, latest & search grid
-│   ├── library.rs          # Local series cards, chapter view, context menu
-│   ├── downloads.rs        # Concurrent download queue & progress tracking
-│   └── theme.rs            # Obsidian celestial design system (Dark & Light)
-├── src/pipeline/           # Async image decoding & LRU cache prefetcher
-├── src/downloader/         # Multi-worker page downloader & CBZ archiver
-├── src/sources/            # Modular SourceProvider trait & MangaDex v5 client
-├── src/formats/            # CBZ, CBR, EPUB, PDF & Remote streaming abstractions
-└── src/db/                 # SQLite database (WAL mode) with progress persistence
+To swap what ← and → do, choose Inverted under Arrow Keys Navigation in Settings.
+
+Where your data is stored
+System	Database and downloads	Cover cache
+Windows	%APPDATA%\solstice\solstice\data\	%LOCALAPPDATA%\solstice\solstice\cache\covers\
+Linux	~/.local/share/solstice/	~/.cache/solstice/covers/
+macOS	~/Library/Application Support/com.solstice.solstice/	~/Library/Caches/com.solstice.solstice/covers/
+
+Downloads are saved as downloads/<Series Title>/Ch. <number>.cbz.
+
+Known issues
+
+Library and progress
+
+Re-adding a folder or file resets its reading progress.
+Entries for missing files are removed, along with their progress.
+The Favorites tab doesn't show favorited series.
+In double-page mode, a chapter may not be marked as read.
+Deleting a series from disk also removes cover.jpg and cover.png from its folder.
+
+Online and downloads
+
+Only 100 chapters are loaded per series, and Next chapter moves to an older one.
+Resuming a download starts the chapter again, and the queue is lost on exit.
+Different releases of the same chapter number overwrite each other.
+Add to Library on a title's page isn't saved.
+
+Settings
+
+Language, reading direction, and concurrent downloads have no effect yet.
+A custom download folder resets when the app restarts.
+Development
+bash
+cargo test
+text
+src/
+├── main.rs       # App state, message routing, shortcuts
+├── ui/           # Iced views and components
+├── sources/      # SourceProvider trait and MangaDex client
+├── formats/      # Local archive and remote chapter readers
+├── pipeline/     # Page loading and caching
+├── downloader/   # Download queue and CBZ packaging
+└── db/           # SQLite storage
+
+To add an online source, implement the SourceProvider trait in src/sources/ and register it in SourceRegistry. The app currently uses only the default source, so selecting between sources also needs UI work.
+
+Credits
+MangaDex and its scanlation groups, for the content and public API
+Iced, Tokio, rusqlite, and image-rs
+Lucide icons
+
+Solstice is an independent project and is not affiliated with MangaDex.
+
+License
+
+MIT © 2026 Caly-sys
