@@ -173,7 +173,7 @@ fn render_modal<'a, Message: 'a + Clone + 'static>(
 
             let version_row = row![
                 text("Version:").size(12).color(theme::TEXT_MUTED),
-                text("0.2.0 (Release)").size(12).color(theme::ACCENT_LAVENDER),
+                text(concat!(env!("CARGO_PKG_VERSION"), " (Release)")).size(12).color(theme::ACCENT_LAVENDER),
             ]
             .spacing(8);
 

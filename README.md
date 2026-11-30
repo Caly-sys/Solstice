@@ -20,8 +20,8 @@ Written in Rust with Iced. No WebView.
 
 </div>
 
-> [!WARNING]
-> Solstice is in early development (v0.2.0). Adding a folder or file again resets its reading progress, and opening the Library removes entries whose files are missing, such as those on an unplugged drive.
+> [!NOTE]
+> Solstice v0.3.0 — pure-Rust desktop reader with local CBZ/EPUB support, MangaDex streaming, persistent download queue, and progress-safe library indexing.
 
 ## ✨ Features
 
@@ -50,9 +50,9 @@ Written in Rust with Iced. No WebView.
 | Format | Status | Notes |
 | :--- | :---: | :--- |
 | CBZ, ZIP | ✅ | JPEG, PNG, WebP, and GIF pages |
-| EPUB | ⚠️ | Imports, but doesn't open in the EPUB reader yet |
-| CBR, RAR | ❌ | May appear in the library, but can't be read |
-| PDF | ❌ | May appear in the library, but can't be read |
+| EPUB | ✅ | Built-in EPUB reader with TOC and chapter progress |
+| CBR, RAR | ❌ | Not supported yet (skipped by library scans) |
+| PDF | ❌ | Not supported yet (skipped by library scans) |
 
 ## 🚀 Getting started
 
@@ -81,7 +81,7 @@ The compiled program is in `target/release/` (`solstice.exe` on Windows).
 2. Select a chapter to read it, or download it.
 3. Follow your queue in **Downloads**.
 
-Online browsing shows English chapters, and titles rated *safe* or *suggestive*.
+Online browsing defaults to English chapters (configurable in **Settings**) and titles rated *safe* or *suggestive*.
 
 ### Adding local files
 
@@ -119,34 +119,8 @@ To swap <kbd>←</kbd> and <kbd>→</kbd>, choose **Inverted** under **Arrow Key
 
 ## 🐛 Known issues
 
-<details>
-<summary><b>Library and reader</b></summary>
-
-- Re-adding a folder or file resets its reading progress.
-- Entries for missing files are removed, along with their progress.
-- The Favorites tab doesn't show favorited series.
-- In double-page mode, a chapter may not be marked as read.
-- Deleting a series from disk also removes `cover.jpg` and `cover.png` from its folder.
-
-</details>
-
-<details>
-<summary><b>Online and downloads</b></summary>
-
-- Only 100 chapters load per series, and **Next chapter** moves to an older one.
-- Resuming a download starts the chapter again, and the queue is lost on exit.
-- Different releases of the same chapter number overwrite each other.
-- **Add to Library** on a title's page isn't saved.
-
-</details>
-
-<details>
-<summary><b>Settings</b></summary>
-
-- Language, reading direction, and concurrent downloads have no effect yet.
-- A custom download folder resets when the app restarts.
-
-</details>
+- **CBR / PDF**: `.cbr` and `.pdf` files are not supported yet and are excluded from library scans and file dialogs.
+- **EPUB styling**: EPUB chapters are rendered as plain formatted text with TOC navigation rather than full HTML/CSS layout.
 
 ## 🛠️ Development
 
