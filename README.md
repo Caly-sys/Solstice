@@ -16,7 +16,7 @@ Written in Rust with Iced. No WebView.
 
 <br>
 
-<img src="assets/preview.png" alt="Solstice preview" width="100%">
+<img src="assets/preview.png" width="100%">
 
 </div>
 
