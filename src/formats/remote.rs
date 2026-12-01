@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 use crate::formats::BookContainer;
@@ -19,6 +19,9 @@ use crate::types::{EpubSpineItem, TocItem};
 
 const USER_AGENT: &str = "Solstice/0.1 (github.com/solstice/reader)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HTTP_ATTEMPTS: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const ERROR_SNIPPET_MAX_CHARS: usize = 300;
 
 /// Global semaphore limiting concurrent remote page downloads to 3 across the pipeline.
 static REMOTE_PAGE_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
@@ -27,20 +30,77 @@ fn get_remote_semaphore() -> &'static tokio::sync::Semaphore {
     REMOTE_PAGE_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(3))
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+fn truncate_snippet(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "<empty body>".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> (Option<Duration>, Option<String>) {
+    let raw = headers
+        .get("x-ratelimit-retry-after")
+        .or_else(|| headers.get(reqwest::header::RETRY_AFTER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let duration = raw.as_deref().and_then(|val| {
+        let parsed = val.parse::<u64>().ok()?;
+        let wait_secs = if parsed > 1_000_000_000 {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            parsed.saturating_sub(now_secs).max(1)
+        } else {
+            parsed.max(1)
+        };
+        Some(Duration::from_secs(wait_secs.min(MAX_RETRY_AFTER_SECS)))
+    });
+
+    (duration, raw)
+}
+
+fn format_retry_after_suffix(raw: Option<&str>) -> String {
+    match raw {
+        Some(val) => format!(" [retry-after={val}]"),
+        None => String::new(),
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct AtHomeResponse {
-    #[serde(rename = "baseUrl", default)]
+    #[serde(rename = "baseUrl", default, deserialize_with = "deserialize_null_default")]
     base_url: String,
+    #[serde(default)]
     chapter: Option<AtHomeChapterData>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct AtHomeChapterData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     hash: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     data: Vec<String>,
-    #[serde(default, rename = "dataSaver")]
+    #[serde(default, rename = "dataSaver", deserialize_with = "deserialize_null_default")]
     data_saver: Vec<String>,
 }
 
@@ -53,6 +113,7 @@ pub struct RemoteChapterContainer {
     cached_pages: RwLock<HashMap<usize, Vec<u8>>>,
     cached_dims: RwLock<HashMap<usize, (u32, u32)>>,
     refresh_counter: AtomicUsize,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl RemoteChapterContainer {
@@ -74,7 +135,51 @@ impl RemoteChapterContainer {
             cached_pages: RwLock::new(HashMap::new()),
             cached_dims: RwLock::new(HashMap::new()),
             refresh_counter: AtomicUsize::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Parses an `AtHomeResponse` into full page image URLs, returning a descriptive error
+    /// when the chapter has 0 hosted pages (commonly external publisher chapters).
+    fn extract_page_urls(
+        data: AtHomeResponse,
+        chapter_id: &str,
+        data_saver: bool,
+    ) -> Result<Vec<String>> {
+        let chapter_data = data.chapter.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Chapter '{chapter_id}' has 0 hosted pages on MangaDex (missing chapter payload; likely externally hosted on an official publisher site)"
+            )
+        })?;
+
+        if chapter_data.data.is_empty() && chapter_data.data_saver.is_empty() {
+            anyhow::bail!(
+                "Chapter '{chapter_id}' has 0 hosted pages on MangaDex (likely externally hosted on an official publisher site)"
+            );
+        }
+
+        let base_url = data.base_url.trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            anyhow::bail!(
+                "MangaDex at-home server returned empty baseUrl for chapter '{chapter_id}'"
+            );
+        }
+
+        let hash = chapter_data.hash;
+        let (mode_path, file_list) = if data_saver && !chapter_data.data_saver.is_empty() {
+            ("data-saver", chapter_data.data_saver)
+        } else if !chapter_data.data.is_empty() {
+            ("data", chapter_data.data)
+        } else {
+            ("data-saver", chapter_data.data_saver)
+        };
+
+        let urls: Vec<String> = file_list
+            .into_iter()
+            .map(|filename| format!("{base_url}/{mode_path}/{hash}/{filename}"))
+            .collect();
+
+        Ok(urls)
     }
 
     /// Fetches the At-Home server endpoint and builds full page image URLs.
@@ -85,43 +190,69 @@ impl RemoteChapterContainer {
     ) -> Result<Vec<String>> {
         let endpoint = format!("https://api.mangadex.org/at-home/server/{}", chapter_id);
 
-        let resp = client
-            .get(&endpoint)
-            .send()
-            .await
-            .with_context(|| format!("Failed to request MangaDex at-home server for chapter '{chapter_id}'"))?;
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
 
-        let resp = resp
-            .error_for_status()
-            .with_context(|| format!("MangaDex at-home server error for chapter '{chapter_id}'"))?;
+            let resp = match client.get(&endpoint).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt < MAX_HTTP_ATTEMPTS && (e.is_timeout() || e.is_connect()) {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "MangaDex at-home network error for chapter '{chapter_id}' ({endpoint}): {e}"
+                    ));
+                }
+            };
 
-        let data: AtHomeResponse = resp
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse at-home response for chapter '{chapter_id}'"))?;
+            let status = resp.status();
+            let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
+            let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
 
-        let chapter_data = data
-            .chapter
-            .ok_or_else(|| anyhow::anyhow!("Missing chapter data in at-home response for '{chapter_id}'"))?;
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let body = resp.text().await.unwrap_or_default();
+                if attempt < MAX_HTTP_ATTEMPTS {
+                    let wait = retry_dur.unwrap_or_else(|| {
+                        Duration::from_secs((u64::from(attempt) * 2).min(MAX_RETRY_AFTER_SECS))
+                    });
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                return Err(anyhow::anyhow!(
+                    "MangaDex at-home server rate-limited (HTTP {status}) for chapter '{chapter_id}'{retry_suffix}: {snippet}"
+                ));
+            }
 
-        let base_url = data.base_url.trim_end_matches('/');
-        let hash = chapter_data.hash;
-        let (mode_path, file_list) = if data_saver && !chapter_data.data_saver.is_empty() {
-            ("data-saver", chapter_data.data_saver)
-        } else if !chapter_data.data.is_empty() {
-            ("data", chapter_data.data)
-        } else if !chapter_data.data_saver.is_empty() {
-            ("data-saver", chapter_data.data_saver)
-        } else {
-            ("data", chapter_data.data)
-        };
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if status.is_server_error() && attempt < MAX_HTTP_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    continue;
+                }
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                return Err(anyhow::anyhow!(
+                    "MangaDex at-home server failed with HTTP {status} for chapter '{chapter_id}'{retry_suffix}: {snippet}"
+                ));
+            }
 
-        let urls: Vec<String> = file_list
-            .into_iter()
-            .map(|filename| format!("{base_url}/{mode_path}/{hash}/{filename}"))
-            .collect();
+            let body = resp.text().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed reading MangaDex at-home response body for chapter '{chapter_id}': {e}"
+                )
+            })?;
 
-        Ok(urls)
+            let data: AtHomeResponse = serde_json::from_str(&body).map_err(|e| {
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                anyhow::anyhow!(
+                    "Failed to parse MangaDex at-home JSON for chapter '{chapter_id}': {e} | body: {snippet}"
+                )
+            })?;
+
+            return Self::extract_page_urls(data, chapter_id, data_saver);
+        }
     }
 
     /// Re-fetches the at-home server endpoint to refresh expired tokens on 404/410.
@@ -134,42 +265,119 @@ impl RemoteChapterContainer {
         Ok(())
     }
 
-    /// Fetches page bytes asynchronously with automatic 404/410 token refresh retry.
+    /// Fetches page bytes asynchronously with automatic 404/410 token refresh and bounded 429/transient retries.
     async fn fetch_page_bytes_async(&self, index: usize) -> Result<Vec<u8>> {
-        let url = {
-            let guard = self
-                .page_urls
-                .read()
-                .map_err(|e| anyhow::anyhow!("URL lock poisoned: {e}"))?;
-            guard
-                .get(index)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Page index {index} out of bounds (len {})", guard.len()))?
-        };
+        let mut has_refreshed = false;
+        let mut attempt: u32 = 0;
 
-        // Acquire rate-limiting permit (max 3 concurrent page fetches)
-        let sem = get_remote_semaphore();
-        let _permit = sem.acquire().await.ok();
+        let bytes = loop {
+            let (url, refresh_epoch_before) = {
+                let guard = self
+                    .page_urls
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("URL lock poisoned: {e}"))?;
+                let u = guard.get(index).cloned().ok_or_else(|| {
+                    anyhow::anyhow!("Page index {index} out of bounds (len {})", guard.len())
+                })?;
+                (u, self.refresh_counter.load(Ordering::SeqCst))
+            };
 
-        let req_res = self.client.get(&url).send().await;
+            // Acquire rate-limiting permit (max 3 concurrent page fetches) for this request
+            let sem = get_remote_semaphore();
+            let permit = sem.acquire().await.ok();
 
-        let resp = match req_res {
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status() == reqwest::StatusCode::GONE => {
-                // Token or node expired: refresh URLs and retry once
-                let _ = self.refresh_urls().await;
-                let refreshed_url = {
-                    let guard = self.page_urls.read().map_err(|e| anyhow::anyhow!("Lock poisoned: {e}"))?;
-                    guard.get(index).cloned().unwrap_or(url)
-                };
-                self.client.get(&refreshed_url).send().await?
+            let req_res = self.client.get(&url).send().await;
+
+            match req_res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
+                    let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
+
+                    if status.is_success() {
+                        match resp.bytes().await {
+                            Ok(b) => break b.to_vec(),
+                            Err(e) => {
+                                drop(permit);
+                                attempt += 1;
+                                if attempt < MAX_HTTP_ATTEMPTS {
+                                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                                    continue;
+                                }
+                                return Err(anyhow::anyhow!(
+                                    "Failed reading page {} bytes from '{url}': {e}",
+                                    index + 1
+                                ));
+                            }
+                        }
+                    }
+
+                    if (status == reqwest::StatusCode::NOT_FOUND
+                        || status == reqwest::StatusCode::GONE)
+                        && !has_refreshed
+                    {
+                        drop(permit);
+                        has_refreshed = true;
+                        let _guard = self.refresh_lock.lock().await;
+                        if self.refresh_counter.load(Ordering::SeqCst) == refresh_epoch_before {
+                            self.refresh_urls().await.map_err(|e| {
+                                anyhow::anyhow!(
+                                    "Page {} returned HTTP {status} and at-home URL refresh failed for chapter '{}': {e}",
+                                    index + 1,
+                                    self.chapter_id
+                                )
+                            })?;
+                        }
+                        continue;
+                    }
+
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        let body = resp.text().await.unwrap_or_default();
+                        drop(permit);
+                        attempt += 1;
+                        if attempt < MAX_HTTP_ATTEMPTS {
+                            let wait = retry_dur.unwrap_or_else(|| {
+                                Duration::from_secs((u64::from(attempt) * 2).min(MAX_RETRY_AFTER_SECS))
+                            });
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                        return Err(anyhow::anyhow!(
+                            "Remote page {} rate-limited (HTTP {status}) for '{url}'{retry_suffix}: {snippet}",
+                            index + 1
+                        ));
+                    }
+
+                    let body = resp.text().await.unwrap_or_default();
+                    drop(permit);
+                    attempt += 1;
+                    if status.is_server_error() && attempt < MAX_HTTP_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                    return Err(anyhow::anyhow!(
+                        "Remote page {} failed with HTTP {status} for '{url}'{retry_suffix}: {snippet}",
+                        index + 1
+                    ));
+                }
+                Err(e) => {
+                    drop(permit);
+                    attempt += 1;
+                    if attempt < MAX_HTTP_ATTEMPTS && (e.is_timeout() || e.is_connect()) {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Remote page {} network error for '{url}': {e}",
+                        index + 1
+                    ));
+                }
             }
-            res => res?,
         };
 
-        let resp = resp.error_for_status()?;
-        let bytes = resp.bytes().await?.to_vec();
-
-        // Sniff dimensions and update caches in memory
+        // Sniff dimensions from magic bytes (never relies on URL file extensions)
         if let Some((w, h)) = Self::sniff_dimensions(&bytes) {
             if let Ok(mut dims) = self.cached_dims.write() {
                 dims.insert(index, (w, h));
@@ -183,7 +391,7 @@ impl RemoteChapterContainer {
         Ok(bytes)
     }
 
-    /// Sniffs image width and height from raw bytes without full raster decode.
+    /// Sniffs image width and height from raw bytes without full raster decode or URL extensions.
     fn sniff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
             if let Ok(dims) = reader.into_dimensions() {
@@ -273,6 +481,7 @@ mod tests {
             cached_pages: RwLock::new(HashMap::new()),
             cached_dims: RwLock::new(HashMap::new()),
             refresh_counter: AtomicUsize::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
         };
 
         assert_eq!(container.page_count(), 3);
@@ -286,5 +495,38 @@ mod tests {
             dims.insert(1, (1600, 1200));
         }
         assert!(container.is_spread(1));
+    }
+
+    #[test]
+    fn test_extract_page_urls_empty_returns_descriptive_error() {
+        let resp: AtHomeResponse = serde_json::from_str(
+            r#"{
+                "baseUrl": "https://uploads.mangadex.org",
+                "chapter": {
+                    "hash": "abc",
+                    "data": [],
+                    "dataSaver": []
+                }
+            }"#,
+        )
+        .expect("Should deserialize empty at-home response");
+
+        let err = RemoteChapterContainer::extract_page_urls(resp, "ext-ch-1", false)
+            .expect_err("Empty chapter should error");
+        let msg = err.to_string();
+        assert!(msg.contains("0 hosted pages"), "Unexpected error: {msg}");
+        assert!(msg.contains("externally hosted"), "Unexpected error: {msg}");
+    }
+
+    #[test]
+    fn test_sniff_dimensions_from_raw_png_bytes() {
+        // Minimal valid 1x1 PNG encoded via image crate
+        let img = image::RgbaImage::new(2, 3);
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("Encode test PNG");
+
+        assert_eq!(RemoteChapterContainer::sniff_dimensions(&buf), Some((2, 3)));
     }
 }

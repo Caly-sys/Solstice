@@ -79,12 +79,21 @@ impl BookMetadata {
 }
 
 #[derive(Debug, Clone)]
+pub struct PageTile {
+    pub width: u32,
+    pub height: u32,
+    pub raw_bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PageData {
     pub page_index: usize,
     pub width: u32,
     pub height: u32,
     pub is_spread: bool,
     pub raw_bytes: Arc<Vec<u8>>,
+    pub auto_cropped: bool,
+    pub tiles: Vec<PageTile>,
 }
 
 impl PageData {
@@ -96,6 +105,47 @@ impl PageData {
             height,
             is_spread,
             raw_bytes: Arc::new(raw_bytes),
+            auto_cropped: false,
+            tiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageLayout {
+    #[default]
+    Single,
+    Double,
+    AutoSpread,
+    LongStrip,
+}
+
+impl PageLayout {
+    pub fn as_setting_str(&self) -> &'static str {
+        match self {
+            PageLayout::Single => "single",
+            PageLayout::Double => "double",
+            PageLayout::AutoSpread => "auto_spread",
+            PageLayout::LongStrip => "long_strip",
+        }
+    }
+
+    pub fn from_setting_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "double" => PageLayout::Double,
+            "auto_spread" | "autospread" => PageLayout::AutoSpread,
+            "long_strip" | "longstrip" | "webtoon" => PageLayout::LongStrip,
+            _ => PageLayout::Single,
+        }
+    }
+}
+
+impl From<SpreadMode> for PageLayout {
+    fn from(mode: SpreadMode) -> Self {
+        match mode {
+            SpreadMode::Single => PageLayout::Single,
+            SpreadMode::Double => PageLayout::Double,
+            SpreadMode::AutoSpread => PageLayout::AutoSpread,
         }
     }
 }
@@ -111,6 +161,57 @@ pub enum SpreadMode {
 pub enum ReadingDirection {
     RightToLeft, // Manga (default)
     LeftToRight, // Western comics
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FitMode {
+    #[default]
+    FitPage,
+    FitWidth,
+    FitHeight,
+    OriginalSize,
+}
+
+impl FitMode {
+    pub fn as_setting_str(&self) -> &'static str {
+        match self {
+            FitMode::FitPage => "fit_page",
+            FitMode::FitWidth => "fit_width",
+            FitMode::FitHeight => "fit_height",
+            FitMode::OriginalSize => "original_size",
+        }
+    }
+
+    pub fn from_setting_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fit_width" | "fitwidth" => FitMode::FitWidth,
+            "fit_height" | "fitheight" => FitMode::FitHeight,
+            "original_size" | "original" | "100%" => FitMode::OriginalSize,
+            _ => FitMode::FitPage,
+        }
+    }
+}
+
+impl From<ZoomMode> for FitMode {
+    fn from(mode: ZoomMode) -> Self {
+        match mode {
+            ZoomMode::FitPage => FitMode::FitPage,
+            ZoomMode::FitWidth => FitMode::FitWidth,
+            ZoomMode::FitHeight => FitMode::FitHeight,
+            ZoomMode::Original => FitMode::OriginalSize,
+        }
+    }
+}
+
+impl From<FitMode> for ZoomMode {
+    fn from(mode: FitMode) -> Self {
+        match mode {
+            FitMode::FitPage => ZoomMode::FitPage,
+            FitMode::FitWidth => ZoomMode::FitWidth,
+            FitMode::FitHeight => ZoomMode::FitHeight,
+            FitMode::OriginalSize => ZoomMode::Original,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +279,8 @@ pub struct ChapterItem {
     pub publish_date: String,
     pub downloaded: bool,
     pub read: bool,
+    #[serde(default)]
+    pub external_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -361,15 +361,56 @@ impl DetailView {
             .padding([1, 4])
             .style(theme::badge_violet_container);
 
-            let dl_btn = button(icons::icon_download(13.0))
-                .style(theme::quick_action_button)
-                .padding(4)
-                .on_press(DetailMessage::DownloadChapter(ch_clone.clone()));
+            let is_external = ch.external_url.as_deref().is_some_and(|u| !u.trim().is_empty());
 
-            let read_btn = button(icons::icon_play(13.0))
+            let external_badge: Element<'_, DetailMessage> = if is_external {
+                container(
+                    text("External").size(10).color(theme::ACCENT_LAVENDER),
+                )
+                .padding([1, 6])
+                .style(|_t| container::Style {
+                    background: Some(Background::Color(theme::from_hex_alpha(0x2B1E4A, 0.9))),
+                    border: Border {
+                        color: theme::ACCENT_PURPLE,
+                        width: 1.0,
+                        radius: iced::border::Radius::from(theme::RADIUS_BADGE),
+                    },
+                    text_color: Some(theme::ACCENT_LAVENDER),
+                    shadow: iced::Shadow::default(),
+                })
+                .into()
+            } else {
+                Space::with_width(Length::Shrink).into()
+            };
+
+            let dl_btn: Element<'_, DetailMessage> = if is_external {
+                Space::with_width(Length::Shrink).into()
+            } else {
+                button(icons::icon_download(13.0))
+                    .style(theme::quick_action_button)
+                    .padding(4)
+                    .on_press(DetailMessage::DownloadChapter(ch_clone.clone()))
+                    .into()
+            };
+
+            let read_btn = if is_external {
+                button(
+                    row![
+                        icons::icon_globe_colored(12.0, theme::ACCENT_LAVENDER),
+                        text("Open Web").size(11).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
                 .style(theme::quick_action_button)
-                .padding(4)
-                .on_press(DetailMessage::ReadChapter(ch_clone));
+                .padding([4, 8])
+                .on_press(DetailMessage::ReadChapter(ch_clone))
+            } else {
+                button(icons::icon_play(13.0))
+                    .style(theme::quick_action_button)
+                    .padding(4)
+                    .on_press(DetailMessage::ReadChapter(ch_clone))
+            };
 
             let item_row = container(
                 row![
@@ -378,6 +419,8 @@ impl DetailView {
                     title_el,
                     Space::with_width(Length::Fixed(8.0)),
                     lang_badge,
+                    Space::with_width(Length::Fixed(6.0)),
+                    external_badge,
                     Space::with_width(Length::Fill),
                     dl_btn,
                     Space::with_width(Length::Fixed(6.0)),

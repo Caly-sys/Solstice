@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
 
@@ -17,6 +18,64 @@ use crate::types::{BookFormat, BookMetadata, ChapterItem, DownloadStatus, Downlo
 
 /// Default concurrency limit for downloading page images within an active chapter.
 const DEFAULT_CONCURRENT_PAGE_DOWNLOADS: usize = 4;
+const MAX_PAGE_ATTEMPTS: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const ERROR_SNIPPET_MAX_CHARS: usize = 300;
+
+fn page_retry_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_millis(500),
+        2 => Duration::from_millis(1500),
+        _ => Duration::from_millis(3000),
+    }
+}
+
+fn truncate_snippet(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "<empty body>".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> (Option<Duration>, Option<String>) {
+    let raw = headers
+        .get("x-ratelimit-retry-after")
+        .or_else(|| headers.get(reqwest::header::RETRY_AFTER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let duration = raw.as_deref().and_then(|val| {
+        let parsed = val.parse::<u64>().ok()?;
+        let wait_secs = if parsed > 1_000_000_000 {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            parsed.saturating_sub(now_secs).max(1)
+        } else {
+            parsed.max(1)
+        };
+        Some(Duration::from_secs(wait_secs.min(MAX_RETRY_AFTER_SECS)))
+    });
+
+    (duration, raw)
+}
+
+fn format_retry_after_suffix(raw: Option<&str>) -> String {
+    match raw {
+        Some(val) => format!(" [retry-after={val}]"),
+        None => String::new(),
+    }
+}
 
 /// Internal shared state of the Downloader.
 struct DownloaderInner {
@@ -357,7 +416,10 @@ async fn process_task(
         .map_err(|e| anyhow::anyhow!("Failed to retrieve page URLs: {e}"))?;
 
     if urls.is_empty() {
-        return Err(anyhow::anyhow!("Chapter contains no pages"));
+        return Err(anyhow::anyhow!(
+            "Chapter '{}' has 0 hosted pages (likely externally hosted on an official publisher site)",
+            task.chapter_id
+        ));
     }
 
     let total_pages = urls.len();
@@ -369,37 +431,149 @@ async fn process_task(
 
     set_task_progress(inner, &task.id, 0, total_pages);
 
-    // 2. Concurrently download pages (bounded by semaphore)
+    // 2. Concurrently download pages (bounded by semaphore) with retries & 404/410 URL refresh
     let max_concurrent = inner
         .max_concurrent_pages
         .load(Ordering::Relaxed)
         .clamp(1, 8);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+    let shared_urls = Arc::new(tokio::sync::RwLock::new(urls));
+    let refresh_epoch = Arc::new(tokio::sync::Mutex::new(0u64));
     let mut join_set = tokio::task::JoinSet::new();
 
-    for (page_idx, url) in urls.into_iter().enumerate() {
+    for page_idx in 0..total_pages {
         let sem = semaphore.clone();
         let client = inner.client.clone();
+        let provider_clone = provider.clone();
+        let chapter_id = task.chapter_id.clone();
+        let shared_urls = shared_urls.clone();
+        let refresh_epoch = refresh_epoch.clone();
+
         join_set.spawn(async move {
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|_| anyhow::anyhow!("Concurrency semaphore closed"))?;
+            let mut has_refreshed = false;
+            let mut attempt: u32 = 0;
 
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("HTTP GET failed for {url}: {e}"))?
-                .error_for_status()
-                .map_err(|e| anyhow::anyhow!("HTTP status error for {url}: {e}"))?;
+            loop {
+                let epoch_before = *refresh_epoch.lock().await;
+                let url = {
+                    let guard = shared_urls.read().await;
+                    guard.get(page_idx).cloned().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Page {} out of bounds (available URLs: {})",
+                            page_idx + 1,
+                            guard.len()
+                        )
+                    })?
+                };
 
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed reading response bytes for {url}: {e}"))?;
+                let permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Concurrency semaphore closed"))?;
 
-            Ok::<(usize, Vec<u8>), anyhow::Error>((page_idx, bytes.to_vec()))
+                match client.get(&url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
+                        let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
+
+                        if status.is_success() {
+                            match resp.bytes().await {
+                                Ok(bytes) => {
+                                    return Ok::<(usize, Vec<u8>), anyhow::Error>((
+                                        page_idx,
+                                        bytes.to_vec(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    drop(permit);
+                                    attempt += 1;
+                                    if attempt < MAX_PAGE_ATTEMPTS {
+                                        tokio::time::sleep(page_retry_backoff(attempt)).await;
+                                        continue;
+                                    }
+                                    return Err(anyhow::anyhow!(
+                                        "Page {} failed reading response bytes for {url}: {e}",
+                                        page_idx + 1
+                                    ));
+                                }
+                            }
+                        }
+
+                        if (status == reqwest::StatusCode::NOT_FOUND
+                            || status == reqwest::StatusCode::GONE)
+                            && !has_refreshed
+                        {
+                            drop(permit);
+                            has_refreshed = true;
+                            let mut epoch_guard = refresh_epoch.lock().await;
+                            if *epoch_guard == epoch_before {
+                                let fresh_urls = provider_clone
+                                    .get_page_urls(&chapter_id)
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow::anyhow!(
+                                            "Page {} got HTTP {status} and at-home URL refresh failed for chapter '{chapter_id}': {e}",
+                                            page_idx + 1
+                                        )
+                                    })?;
+                                if page_idx >= fresh_urls.len() {
+                                    return Err(anyhow::anyhow!(
+                                        "Page {} got HTTP {status} and refreshed URL list only has {} pages for chapter '{chapter_id}'",
+                                        page_idx + 1,
+                                        fresh_urls.len()
+                                    ));
+                                }
+                                *shared_urls.write().await = fresh_urls;
+                                *epoch_guard += 1;
+                            }
+                            drop(epoch_guard);
+                            continue;
+                        }
+
+                        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            let body = resp.text().await.unwrap_or_default();
+                            drop(permit);
+                            attempt += 1;
+                            if attempt < MAX_PAGE_ATTEMPTS {
+                                let wait = retry_dur.unwrap_or_else(|| page_retry_backoff(attempt));
+                                tokio::time::sleep(wait).await;
+                                continue;
+                            }
+                            let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                            return Err(anyhow::anyhow!(
+                                "Page {} rate-limited (HTTP {status}) for {url}{retry_suffix}: {snippet}",
+                                page_idx + 1
+                            ));
+                        }
+
+                        let body = resp.text().await.unwrap_or_default();
+                        drop(permit);
+                        attempt += 1;
+                        if status.is_server_error() && attempt < MAX_PAGE_ATTEMPTS {
+                            tokio::time::sleep(page_retry_backoff(attempt)).await;
+                            continue;
+                        }
+                        let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                        return Err(anyhow::anyhow!(
+                            "Page {} failed with HTTP {status} for {url}{retry_suffix}: {snippet}",
+                            page_idx + 1
+                        ));
+                    }
+                    Err(e) => {
+                        drop(permit);
+                        attempt += 1;
+                        if attempt < MAX_PAGE_ATTEMPTS {
+                            tokio::time::sleep(page_retry_backoff(attempt)).await;
+                            continue;
+                        }
+                        return Err(anyhow::anyhow!(
+                            "Page {} HTTP GET failed for {url}: {e}",
+                            page_idx + 1
+                        ));
+                    }
+                }
+            }
         });
     }
 
@@ -444,7 +618,6 @@ async fn process_task(
         normalized_title
     };
     let sanitized_title = sanitize_filename(&canonical_title);
-    let sanitized_chapter = sanitize_filename(&task.chapter_number);
     let download_dir = inner
         .download_dir
         .lock()
@@ -482,11 +655,7 @@ async fn process_task(
         }
     }
 
-    let file_name = if task.chapter_number.trim().is_empty() || sanitized_chapter.trim().is_empty() {
-        format!("Ch. Oneshot ({}).cbz", sanitize_filename(&task.chapter_id))
-    } else {
-        format!("Ch. {sanitized_chapter}.cbz")
-    };
+    let file_name = cbz_filename_for_chapter(&task.chapter_number, &task.chapter_id);
     let cbz_path = target_dir.join(&file_name);
     let temp_cbz_path = target_dir.join(format!(".tmp_{file_name}"));
 
@@ -560,7 +729,35 @@ async fn process_task(
     Ok(())
 }
 
-/// Builds a standard CBZ (ZIP) archive from in-memory pages with sequential 3-digit naming.
+/// Builds a collision-free CBZ filename for a chapter by incorporating a short sanitized chapter ID suffix.
+///
+/// Different scanlation groups releasing the same chapter number will produce distinct files
+/// (`Ch. {chapter} [{short_id}].cbz`) rather than overwriting each other.
+pub fn cbz_filename_for_chapter(chapter_number: &str, chapter_id: &str) -> String {
+    let sanitized_chapter = sanitize_filename(chapter_number);
+    let sanitized_id = sanitize_filename(chapter_id);
+    if chapter_number.trim().is_empty() || sanitized_chapter == "Unknown" {
+        format!("Ch. Oneshot ({sanitized_id}).cbz")
+    } else {
+        let short_id: String = sanitized_id.chars().take(8).collect();
+        format!("Ch. {sanitized_chapter} [{short_id}].cbz")
+    }
+}
+
+/// Detects the file extension for an image buffer from magic bytes, defaulting to `"jpg"`.
+pub fn detect_image_extension(bytes: &[u8]) -> &'static str {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Gif) => "gif",
+        Ok(image::ImageFormat::Bmp) => "bmp",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        _ => "jpg",
+    }
+}
+
+/// Builds a standard CBZ (ZIP) archive from in-memory pages with sequential 3-digit naming
+/// and magic-byte image extensions.
 pub fn create_cbz_archive(path: &Path, pages: &[Vec<u8>]) -> anyhow::Result<()> {
     let file = std::fs::File::create(path)
         .map_err(|e| anyhow::anyhow!("Failed to create CBZ file at {path:?}: {e}"))?;
@@ -569,7 +766,8 @@ pub fn create_cbz_archive(path: &Path, pages: &[Vec<u8>]) -> anyhow::Result<()> 
         .compression_method(zip::CompressionMethod::Deflated);
 
     for (i, page_bytes) in pages.iter().enumerate() {
-        let entry_name = format!("{:03}.jpg", i + 1);
+        let ext = detect_image_extension(page_bytes);
+        let entry_name = format!("{:03}.{ext}", i + 1);
         zip.start_file(&entry_name, options)
             .map_err(|e| anyhow::anyhow!("Failed to start zip entry {entry_name}: {e}"))?;
         zip.write_all(page_bytes)
@@ -591,7 +789,8 @@ pub fn create_cbz_in_memory(pages: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
             .compression_method(zip::CompressionMethod::Deflated);
 
         for (i, page_bytes) in pages.iter().enumerate() {
-            let entry_name = format!("{:03}.jpg", i + 1);
+            let ext = detect_image_extension(page_bytes);
+            let entry_name = format!("{:03}.{ext}", i + 1);
             zip.start_file(&entry_name, options)
                 .map_err(|e| anyhow::anyhow!("Failed to start zip entry {entry_name}: {e}"))?;
             zip.write_all(page_bytes)
@@ -788,6 +987,7 @@ mod tests {
             publish_date: "2026-01-01".to_string(),
             downloaded: false,
             read: false,
+            external_url: None,
         }
     }
 
@@ -974,11 +1174,11 @@ mod tests {
         }
         assert!(completed, "Task did not reach Completed status in time");
 
-        // Verify CBZ file exists on disk with Ch. <num>.cbz naming
+        // Verify CBZ file exists on disk with collision-free Ch. <num> [<short_id>].cbz naming
         let expected_file = temp_dir
             .path()
             .join("Chainsaw Man")
-            .join("Ch. 42.cbz");
+            .join(cbz_filename_for_chapter("42", "ch-end-to-end"));
         assert!(expected_file.exists(), "CBZ file was not created on disk");
 
         // Verify Series hierarchy in SQLite
@@ -1192,5 +1392,150 @@ mod tests {
 
         let cover_bytes = std::fs::read(series_dir.join("cover.jpg")).expect("cover fallback missing");
         assert_eq!(cover_bytes, b"\x89PNG\r\n\x1a\nValidPage");
+    }
+
+    #[test]
+    fn test_detect_image_extension_magic_bytes() {
+        assert_eq!(detect_image_extension(b"\xFF\xD8\xFF\xE0jpeg"), "jpg");
+        assert_eq!(detect_image_extension(b"\x89PNG\r\n\x1a\npng"), "png");
+        assert_eq!(detect_image_extension(b"RIFF\x00\x00\x00\x00WEBPvp8"), "webp");
+        assert_eq!(detect_image_extension(b"GIF89agif"), "gif");
+        assert_eq!(detect_image_extension(b"BM\x00\x00\x00\x00bmp"), "bmp");
+        assert_eq!(detect_image_extension(b"unknown-bytes"), "jpg");
+    }
+
+    #[test]
+    fn test_collision_free_cbz_filenames_for_same_chapter_number() {
+        let name_a = cbz_filename_for_chapter("1", "11111111-aaaa-bbbb-cccc-000000000001");
+        let name_b = cbz_filename_for_chapter("1", "22222222-dddd-eeee-ffff-000000000002");
+        assert_eq!(name_a, "Ch. 1 [11111111].cbz");
+        assert_eq!(name_b, "Ch. 1 [22222222].cbz");
+        assert_ne!(name_a, name_b);
+    }
+
+    #[tokio::test]
+    async fn test_page_404_triggers_url_refresh_and_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct RefreshingProvider {
+            expired_url: String,
+            fresh_url: String,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceProvider for RefreshingProvider {
+            fn name(&self) -> &'static str {
+                "RefreshingProvider"
+            }
+            async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
+                Ok(MangaDetail {
+                    item: MangaItem {
+                        id: manga_id.to_string(),
+                        source: "mock".to_string(),
+                        title: "Refresh Test Manga".to_string(),
+                        author: None,
+                        cover_url: String::new(),
+                        description: String::new(),
+                        status: "ongoing".to_string(),
+                        tags: vec![],
+                        latest_chapter: None,
+                        in_library: false,
+                    },
+                    chapters: vec![],
+                })
+            }
+            async fn get_chapters(
+                &self,
+                _manga_id: &str,
+                _lang: Option<&str>,
+            ) -> anyhow::Result<Vec<ChapterItem>> {
+                Ok(Vec::new())
+            }
+            async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec![self.expired_url.clone()])
+                } else {
+                    Ok(vec![self.fresh_url.clone()])
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener failed");
+        let local_addr = listener.local_addr().expect("local addr failed");
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /expired") {
+                        let body = b"Expired token";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let body = b"\x89PNG\r\n\x1a\nRefreshedPage";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+
+        let provider = Arc::new(RefreshingProvider {
+            expired_url: format!("http://{}/expired.png", local_addr),
+            fresh_url: format!("http://{}/fresh.png", local_addr),
+            calls: AtomicUsize::new(0),
+        });
+
+        let ch = sample_chapter("aaaa1111-refresh-test", "7");
+        downloader
+            .enqueue("manga-refresh", "Refresh Test Manga", &ch, provider.clone())
+            .expect("enqueue failed");
+
+        let mut completed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(t) = downloader
+                .get_tasks()
+                .iter()
+                .find(|t| t.id == "aaaa1111-refresh-test")
+            {
+                if t.status == DownloadStatus::Completed {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(completed, "Download should succeed after 404 URL refresh");
+        assert!(
+            provider.calls.load(Ordering::SeqCst) >= 2,
+            "Provider get_page_urls should have been called again on 404"
+        );
     }
 }

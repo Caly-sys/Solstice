@@ -523,7 +523,10 @@ impl Library {
                                     }
                                     if let Some(dir) = series_dir {
                                         let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                                        if !is_generic_root_folder(dir_name) && dir.exists() {
+                                        if !is_generic_root_folder(dir_name)
+                                            && dir.exists()
+                                            && is_solstice_managed_dir(&dir, db)
+                                        {
                                             let has_other_files = std::fs::read_dir(&dir)
                                                 .map(|entries| {
                                                     entries.filter_map(|e| e.ok()).any(|entry| {
@@ -1239,6 +1242,107 @@ fn is_generic_root_folder(folder_name: &str) -> bool {
     )
 }
 
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn is_strictly_inside(dir: &Path, root: &Path) -> bool {
+    if let (Ok(dir_canon), Ok(root_canon)) = (std::fs::canonicalize(dir), std::fs::canonicalize(root)) {
+        return dir_canon != root_canon && dir_canon.starts_with(&root_canon);
+    }
+    let dir_norm = normalize_path_lexical(dir);
+    let root_norm = normalize_path_lexical(root);
+    dir_norm != root_norm && dir_norm.starts_with(&root_norm)
+}
+
+/// Returns `true` only if `dir` is strictly inside a Solstice-managed directory
+/// (configured `download_dir`, default Solstice `downloads` directory, or `db.covers_dir()` / app data dir).
+/// Prevents deleting `cover.jpg`/`cover.png` or folders in arbitrary user-imported directories.
+pub fn is_solstice_managed_dir(dir: &Path, db: &Database) -> bool {
+    let mut managed_roots: Vec<PathBuf> = Vec::new();
+
+    if let Ok(Some(dl_dir)) = db.get_setting("download_dir") {
+        let trimmed = dl_dir.trim();
+        if !trimmed.is_empty() {
+            managed_roots.push(PathBuf::from(trimmed));
+        }
+    }
+
+    if let Some(proj_dirs) = directories::ProjectDirs::from("com", "solstice", "solstice") {
+        managed_roots.push(proj_dirs.data_dir().join("downloads"));
+    }
+
+    let covers_dir = db.covers_dir();
+    managed_roots.push(covers_dir.to_path_buf());
+    if !db.is_in_memory() {
+        if let Some(parent) = covers_dir.parent() {
+            if parent != std::env::temp_dir().as_path() {
+                managed_roots.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    managed_roots.iter().any(|root| is_strictly_inside(dir, root))
+}
+
+fn parse_number_prefix(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    let num_str: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num_str.is_empty() {
+        return None;
+    }
+    num_str.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn parse_leading_chapter_number(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+
+    let mut end = 0;
+    let mut seen_dot = false;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_digit() {
+            end += 1;
+        } else if b == b'.'
+            && !seen_dot
+            && end + 1 < bytes.len()
+            && bytes[end + 1].is_ascii_digit()
+        {
+            seen_dot = true;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+
+    let rest = &s[end..];
+    let valid_boundary = match rest.chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, '-' | '_' | '.'),
+    };
+    if !valid_boundary {
+        return None;
+    }
+
+    s[..end].parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 /// Helper to extract normalized series name, chapter number, and chapter stem from a file path.
 pub fn parse_series_and_chapter(file_path: &Path) -> (String, f64, String) {
     parse_series_and_chapter_in_root(file_path, None)
@@ -1260,48 +1364,40 @@ pub fn parse_series_and_chapter_in_root(file_path: &Path, root_dir: Option<&Path
         .unwrap_or("")
         .trim();
 
-    let mut chapter_num = 1.0;
     let stem_lower = stem.to_lowercase();
+    let mut chapter_num: Option<f64> = None;
+
     if let Some(pos) = stem_lower.find("ch.") {
-        let after = stem_lower[pos + 3..].trim();
-        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        if let Ok(num) = num_str.parse::<f64>() {
-            chapter_num = num;
+        chapter_num = parse_number_prefix(&stem_lower[pos + 3..]);
+    }
+    if chapter_num.is_none() {
+        if let Some(pos) = stem_lower.find("chapter") {
+            chapter_num = parse_number_prefix(&stem_lower[pos + 7..]);
         }
-    } else if let Some(pos) = stem_lower.find("chapter") {
-        let after = stem_lower[pos + 7..].trim();
-        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        if let Ok(num) = num_str.parse::<f64>() {
-            chapter_num = num;
+    }
+    if chapter_num.is_none() {
+        if let Some(pos) = stem_lower.find("vol.") {
+            chapter_num = parse_number_prefix(&stem_lower[pos + 4..]);
         }
-    } else if let Some(pos) = stem_lower.find("vol.") {
-        let after = stem_lower[pos + 4..].trim();
-        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        if let Ok(num) = num_str.parse::<f64>() {
-            chapter_num = num;
+    }
+    if chapter_num.is_none() {
+        if let Some(pos) = stem_lower.rfind(" - ") {
+            chapter_num = parse_number_prefix(&stem_lower[pos + 3..]);
         }
-    } else if let Some(pos) = stem_lower.rfind(" - ") {
-        let after = stem_lower[pos + 3..].trim();
-        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        if let Ok(num) = num_str.parse::<f64>() {
-            chapter_num = num;
-        }
-    } else if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        if let Ok(num) = stem.parse::<f64>() {
-            if num.is_finite() {
-                chapter_num = num;
-            }
-        }
-    } else if let Some((_, tail)) = stem.rsplit_once(char::is_whitespace) {
-        let tail = tail.trim();
-        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            if let Ok(num) = tail.parse::<f64>() {
-                if num.is_finite() {
-                    chapter_num = num;
-                }
+    }
+    if chapter_num.is_none() {
+        chapter_num = parse_leading_chapter_number(stem);
+    }
+    if chapter_num.is_none() {
+        if let Some((_, tail)) = stem.rsplit_once(char::is_whitespace) {
+            let tail = tail.trim();
+            if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                chapter_num = tail.parse::<f64>().ok().filter(|n| n.is_finite());
             }
         }
     }
+
+    let chapter_num = chapter_num.unwrap_or(1.0);
 
     let is_at_scan_root = root_dir.is_some_and(|r| parent_dir == Some(r));
     let normalized_stem = crate::db::normalize_series_title(stem);
@@ -1416,4 +1512,53 @@ pub fn scan_and_persist_directory(dir: &Path, db: Option<Database>) -> Vec<BookM
         }
     }
     scanned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_local_filenames_parse_distinct_chapters() {
+        let root = Path::new("library");
+        let cases = [
+            ("library/Berserk/01.cbz", 1.0),
+            ("library/Berserk/02.cbz", 2.0),
+            ("library/Berserk/01 - Prologue.cbz", 1.0),
+            ("library/Berserk/02_chapter.cbz", 2.0),
+            ("library/Berserk/02_Extra.cbz", 2.0),
+            ("library/Berserk/03.5 - Extra.cbz", 3.5),
+            ("library/Berserk/04-Interlude.cbz", 4.0),
+            ("library/Berserk/05. Side Story.cbz", 5.0),
+            ("library/20th Century Boys/20th Century Boys.cbz", 1.0),
+            ("library/20th Century Boys/20th Century Boys - 07.cbz", 7.0),
+        ];
+
+        for (path_str, expected) in cases {
+            let (_, ch_num, _) = parse_series_and_chapter_in_root(Path::new(path_str), Some(root));
+            assert!(
+                (ch_num - expected).abs() < f64::EPSILON,
+                "expected chapter {expected} for {path_str}, got {ch_num}"
+            );
+        }
+    }
+
+    #[test]
+    fn solstice_managed_dir_guards_user_folders() {
+        let managed_tmp = tempfile::tempdir().expect("managed tempdir");
+        let user_tmp = tempfile::tempdir().expect("user tempdir");
+
+        let managed_series = managed_tmp.path().join("MyDownloadedSeries");
+        let user_series = user_tmp.path().join("UserOwnedSeries");
+        std::fs::create_dir_all(&managed_series).expect("create managed series dir");
+        std::fs::create_dir_all(&user_series).expect("create user series dir");
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        db.set_setting("download_dir", &managed_tmp.path().to_string_lossy())
+            .expect("set download_dir");
+
+        assert!(is_solstice_managed_dir(&managed_series, &db));
+        assert!(!is_solstice_managed_dir(managed_tmp.path(), &db));
+        assert!(!is_solstice_managed_dir(&user_series, &db));
+    }
 }

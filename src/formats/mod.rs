@@ -1,6 +1,7 @@
 pub mod cbz;
 pub mod cbr;
 pub mod epub_format;
+pub mod image_ops;
 pub mod pdf_format;
 pub mod remote;
 

@@ -36,11 +36,22 @@ use ui::shell::{view_shell, ShellMessage, ShellModal, ShellState};
 
 #[derive(Debug, Clone, Copy)]
 struct ReaderViewPrefs {
+    layout: types::PageLayout,
     spread_mode: SpreadMode,
+    fit_mode: types::FitMode,
     zoom_mode: types::ZoomMode,
+    long_strip_padding: f32,
+    auto_crop_margins: bool,
     direction: ReadingDirection,
     show_osd: bool,
     is_fullscreen: bool,
+}
+
+struct NextChapterStaging {
+    chapter_id: String,
+    generation: u64,
+    container: Arc<dyn BookContainer>,
+    pages: Vec<PageData>,
 }
 
 // ============================================================================
@@ -84,8 +95,14 @@ pub struct SolsticeApp {
     reading_direction: ReadingDirection,
     concurrent_downloads: usize,
     invert_arrow_keys: bool,
+    reader_layout: types::PageLayout,
+    reader_fit_mode: types::FitMode,
+    long_strip_padding: f32,
+    auto_crop_margins: bool,
     load_generation: u64,
     pending_reader_prefs: Option<ReaderViewPrefs>,
+    next_chapter_staging: Option<NextChapterStaging>,
+    next_chapter_prefetch_inflight: Option<(String, u64)>,
     active_remote_cover_url: String,
     cursor_position: iced::Point,
     window_size: iced::Size,
@@ -148,6 +165,13 @@ pub enum AppMessage {
         generation: u64,
         page: PageData,
     },
+    NextChapterStaged {
+        generation: u64,
+        chapter_id: String,
+        container: Arc<dyn BookContainer>,
+        pages: Vec<PageData>,
+    },
+    NextChapterPrefetchFailed,
     EpubSpineLoaded {
         generation: u64,
         item: types::EpubSpineItem,
@@ -185,6 +209,10 @@ impl std::fmt::Debug for AppMessage {
             Self::RemoteChapterOpened { chapter_id, .. } => write!(f, "RemoteChapterOpened({})", chapter_id),
             Self::LocalChapterOpened { chapter, .. } => write!(f, "LocalChapterOpened({:?})", chapter.title),
             Self::PageDataLoaded { page, .. } => write!(f, "PageDataLoaded({})", page.page_index),
+            Self::NextChapterStaged { chapter_id, pages, .. } => {
+                write!(f, "NextChapterStaged({}, {} pages)", chapter_id, pages.len())
+            }
+            Self::NextChapterPrefetchFailed => write!(f, "NextChapterPrefetchFailed"),
             Self::EpubSpineLoaded { item, .. } => write!(f, "EpubSpineLoaded({})", item.index),
             Self::PopularLoaded(_) => write!(f, "PopularLoaded"),
             Self::MangaDetailLoaded { .. } => write!(f, "MangaDetailLoaded"),
@@ -279,6 +307,41 @@ impl SolsticeApp {
             .map(|s| s == "true" || s == "1")
             .unwrap_or(false);
 
+        let reader_layout = db
+            .get_setting("reader_layout")
+            .ok()
+            .flatten()
+            .map(|s| types::PageLayout::from_setting_str(&s))
+            .unwrap_or_default();
+
+        let reader_fit_mode = db
+            .get_setting("reader_fit_mode")
+            .ok()
+            .flatten()
+            .map(|s| types::FitMode::from_setting_str(&s))
+            .unwrap_or_else(|| {
+                if reader_layout == types::PageLayout::LongStrip {
+                    types::FitMode::FitWidth
+                } else {
+                    types::FitMode::FitPage
+                }
+            });
+
+        let long_strip_padding = db
+            .get_setting("long_strip_padding")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 64.0);
+
+        let auto_crop_margins = db
+            .get_setting("auto_crop_margins")
+            .ok()
+            .flatten()
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false);
+
         let downloader = Downloader::new(db.clone(), download_dir);
         downloader.set_concurrent_downloads(concurrent_downloads);
 
@@ -325,8 +388,14 @@ impl SolsticeApp {
             reading_direction,
             concurrent_downloads,
             invert_arrow_keys,
+            reader_layout,
+            reader_fit_mode,
+            long_strip_padding,
+            auto_crop_margins,
             load_generation: 0,
             pending_reader_prefs: None,
+            next_chapter_staging: None,
+            next_chapter_prefetch_inflight: None,
             active_remote_cover_url: String::new(),
             cursor_position: iced::Point::ORIGIN,
             window_size: iced::Size::new(1320.0, 860.0),
@@ -509,6 +578,12 @@ impl SolsticeApp {
                         all_chapters,
                         chapter_index,
                     });
+                reader.apply_reader_preferences(
+                    self.reader_layout,
+                    self.reader_fit_mode,
+                    self.long_strip_padding,
+                    self.auto_crop_margins,
+                );
                 reader.is_fullscreen = self.fullscreen;
                 if let Some(p) = prefs {
                     apply_reader_prefs(&mut reader, p);
@@ -596,6 +671,12 @@ impl SolsticeApp {
                                 chapter_index,
                                 all_chapters,
                             });
+                        reader.apply_reader_preferences(
+                            self.reader_layout,
+                            self.reader_fit_mode,
+                            self.long_strip_padding,
+                            self.auto_crop_margins,
+                        );
                         reader.is_fullscreen = self.fullscreen;
                         if let Some(p) = prefs {
                             apply_reader_prefs(&mut reader, p);
@@ -623,10 +704,44 @@ impl SolsticeApp {
             // Asynchronously Loaded Page Data
             AppMessage::PageDataLoaded { generation, page } => {
                 if generation == self.load_generation {
+                    let mut should_prefetch_ahead = false;
                     if let AppView::Manga { reader, .. } = &mut self.view {
+                        let page_idx = page.page_index;
                         let _ = reader.update(MangaMessage::PageLoaded(page));
+                        if reader.pages_to_display().contains(&page_idx) {
+                            should_prefetch_ahead = true;
+                        }
+                    }
+                    if should_prefetch_ahead {
+                        return self.schedule_background_prefetch();
                     }
                 }
+                Task::none()
+            }
+
+            // Asynchronously Staged Next Chapter (first 2-3 pages pre-decoded)
+            AppMessage::NextChapterStaged {
+                generation,
+                chapter_id,
+                container,
+                pages,
+            } => {
+                if generation == self.load_generation
+                    && matches!(self.view, AppView::Manga { .. })
+                {
+                    self.next_chapter_staging = Some(NextChapterStaging {
+                        chapter_id,
+                        generation,
+                        container,
+                        pages,
+                    });
+                }
+                self.next_chapter_prefetch_inflight = None;
+                Task::none()
+            }
+
+            AppMessage::NextChapterPrefetchFailed => {
+                self.next_chapter_prefetch_inflight = None;
                 Task::none()
             }
 
@@ -743,7 +858,7 @@ impl SolsticeApp {
             ..
         } = &self.view
         {
-            let current = reader.current_page;
+            let current = reader.effective_progress_page();
             let total = *total_pages;
             let b_id = *book_id;
 
@@ -1082,18 +1197,30 @@ impl SolsticeApp {
             match key.as_ref() {
                 // '1': Switch to Single Page
                 Key::Character("1") => {
-                    if let AppView::Manga { reader, .. } = &mut self.view {
-                        reader.spread_mode = SpreadMode::Single;
-                        self.ensure_pages_loaded()
+                    if let AppView::Manga { .. } = &self.view {
+                        self.update(AppMessage::Manga(MangaMessage::SetLayout(
+                            types::PageLayout::Single,
+                        )))
                     } else {
                         Task::none()
                     }
                 }
                 // '2': Switch to Double Page
                 Key::Character("2") => {
-                    if let AppView::Manga { reader, .. } = &mut self.view {
-                        reader.spread_mode = SpreadMode::Double;
-                        self.ensure_pages_loaded()
+                    if let AppView::Manga { .. } = &self.view {
+                        self.update(AppMessage::Manga(MangaMessage::SetLayout(
+                            types::PageLayout::Double,
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+                // '3': Switch to Long-Strip / Webtoon mode
+                Key::Character("3") => {
+                    if let AppView::Manga { .. } = &self.view {
+                        self.update(AppMessage::Manga(MangaMessage::SetLayout(
+                            types::PageLayout::LongStrip,
+                        )))
                     } else {
                         Task::none()
                     }
@@ -1380,6 +1507,14 @@ impl SolsticeApp {
                 Task::none()
             }
             DetailMessage::DownloadChapter(ref ch) => {
+                if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    open_url_in_browser(url);
+                    self.shell_state.error_banner = Some(format!(
+                        "Chapter {} is externally hosted ({}) and cannot be downloaded from MangaDex — opened in your browser.",
+                        ch.chapter_number, url
+                    ));
+                    return Task::none();
+                }
                 let (manga_id, manga_title) = if let AppView::Detail(ref detail_view) = self.view {
                     (detail_view.detail.item.id.clone(), detail_view.detail.item.title.clone())
                 } else {
@@ -1398,9 +1533,14 @@ impl SolsticeApp {
                     let manga_id = detail_view.detail.item.id.clone();
                     let manga_title = detail_view.detail.item.title.clone();
                     let provider = self.source_registry.default_source();
+                    let mut skipped_external = 0usize;
 
                     for ch in &detail_view.detail.chapters {
                         if detail_view.selected_chapters.contains(&ch.id) {
+                            if ch.external_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                                skipped_external += 1;
+                                continue;
+                            }
                             if let Err(e) = self
                                 .downloader
                                 .enqueue(&manga_id, &manga_title, ch, provider.clone())
@@ -1411,11 +1551,25 @@ impl SolsticeApp {
                             }
                         }
                     }
+                    if skipped_external > 0 && self.shell_state.error_banner.is_none() {
+                        self.shell_state.error_banner = Some(format!(
+                            "Skipped {} externally hosted chapter(s) that must be read on the official publisher site.",
+                            skipped_external
+                        ));
+                    }
                     self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 }
                 Task::none()
             }
             DetailMessage::ReadChapter(ch) => {
+                if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    open_url_in_browser(url);
+                    self.shell_state.error_banner = Some(format!(
+                        "Chapter {} is hosted externally ({}) — opened in your default browser.",
+                        ch.chapter_number, url
+                    ));
+                    return Task::none();
+                }
                 if let AppView::Detail(ref detail_view) = self.view {
                     let manga_id = detail_view.detail.item.id.clone();
                     let manga_title = detail_view.detail.item.title.clone();
@@ -1663,6 +1817,12 @@ impl SolsticeApp {
                 let pipeline = PagePipeline::new(container.clone());
                 let mut reader = MangaReader::new(book_id, total_pages, initial_page)
                     .with_settings(self.reading_direction, self.invert_arrow_keys);
+                reader.apply_reader_preferences(
+                    self.reader_layout,
+                    self.reader_fit_mode,
+                    self.long_strip_padding,
+                    self.auto_crop_margins,
+                );
                 reader.is_fullscreen = self.fullscreen;
                 if let Some(p) = prefs {
                     apply_reader_prefs(&mut reader, p);
@@ -1733,11 +1893,100 @@ impl SolsticeApp {
         if target_index >= all_chapters.len() {
             return Task::none();
         }
-        self.load_generation = self.load_generation.wrapping_add(1);
-        let gen = self.load_generation;
         let ch = all_chapters[target_index].clone();
+        if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            open_url_in_browser(url);
+            self.pending_reader_prefs = None;
+            self.shell_state.error_banner = Some(format!(
+                "Chapter {} is hosted externally ({}) — opened in your default browser.",
+                ch.chapter_number, url
+            ));
+            return Task::none();
+        }
+
         let chapter_id = ch.id.clone();
         let chapter_number = ch.chapter_number.clone();
+
+        // Promote matching pre-fetched next-chapter staging cache immediately if available
+        if let Some(staged) = self.next_chapter_staging.take() {
+            if staged.chapter_id == chapter_id {
+                let prefs = self.pending_reader_prefs.take();
+                self.release_active_reader_handles();
+                self.active_remote_cover_url = cover_url.clone();
+
+                let total_pages = staged.container.page_count();
+                let start_page = if let Some(p) = initial_page {
+                    p.min(total_pages.saturating_sub(1))
+                } else {
+                    self.db
+                        .get_online_chapter_progress(&chapter_id)
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.page_index.min(total_pages.saturating_sub(1)))
+                        .unwrap_or(0)
+                };
+
+                let chapter_title = all_chapters
+                    .get(target_index)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+
+                let _ = self.db.upsert_online_history(&db::OnlineHistoryEntry {
+                    id: 0,
+                    manga_id: manga_id.clone(),
+                    manga_title: manga_title.clone(),
+                    cover_url,
+                    chapter_id: chapter_id.clone(),
+                    chapter_number: chapter_number.clone(),
+                    chapter_title,
+                    page_index: start_page,
+                    total_pages,
+                    updated_at: 0,
+                });
+
+                let pipeline = PagePipeline::new(staged.container.clone());
+                let mut reader = MangaReader::new(0, total_pages, start_page)
+                    .with_settings(self.reading_direction, self.invert_arrow_keys)
+                    .with_chapter_info(ui::manga::StreamChapterInfo {
+                        manga_id,
+                        manga_title,
+                        chapter_id,
+                        chapter_number,
+                        all_chapters,
+                        chapter_index: target_index,
+                    });
+                reader.apply_reader_preferences(
+                    self.reader_layout,
+                    self.reader_fit_mode,
+                    self.long_strip_padding,
+                    self.auto_crop_margins,
+                );
+                reader.is_fullscreen = self.fullscreen;
+                if let Some(p) = prefs {
+                    apply_reader_prefs(&mut reader, p);
+                }
+
+                // Promote pre-decoded pages directly into the new reader
+                for page in staged.pages {
+                    if page.auto_cropped == reader.auto_crop_margins {
+                        let _ = reader.update(MangaMessage::PageLoaded(page));
+                    }
+                }
+
+                self.view = AppView::Manga {
+                    reader,
+                    container: staged.container,
+                    pipeline,
+                    book_id: 0,
+                    total_pages,
+                };
+
+                return self.ensure_pages_loaded();
+            }
+        }
+
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let gen = self.load_generation;
 
         Task::perform(
             async move {
@@ -1771,6 +2020,56 @@ impl SolsticeApp {
         series_title: String,
         initial_page: Option<usize>,
     ) -> Task<AppMessage> {
+        let staging_key = local_chapter_staging_key(&chapter.file_path);
+        if let Some(staged) = self.next_chapter_staging.take() {
+            if staged.chapter_id == staging_key {
+                let prefs = self.pending_reader_prefs.take();
+                self.release_active_reader_handles();
+
+                let total_pages = staged.container.page_count();
+                let start_page = if let Some(p) = initial_page {
+                    p.min(total_pages.saturating_sub(1))
+                } else {
+                    chapter.current_page.min(total_pages.saturating_sub(1))
+                };
+                let pipeline = PagePipeline::new(staged.container.clone());
+                let mut reader = MangaReader::new(0, total_pages, start_page)
+                    .with_settings(self.reading_direction, self.invert_arrow_keys)
+                    .with_local_chapter_info(ui::manga::LocalChapterInfo {
+                        series_id: chapter.series_id,
+                        series_title,
+                        chapter_index,
+                        all_chapters,
+                    });
+                reader.apply_reader_preferences(
+                    self.reader_layout,
+                    self.reader_fit_mode,
+                    self.long_strip_padding,
+                    self.auto_crop_margins,
+                );
+                reader.is_fullscreen = self.fullscreen;
+                if let Some(p) = prefs {
+                    apply_reader_prefs(&mut reader, p);
+                }
+
+                for page in staged.pages {
+                    if page.auto_cropped == reader.auto_crop_margins {
+                        let _ = reader.update(MangaMessage::PageLoaded(page));
+                    }
+                }
+
+                self.view = AppView::Manga {
+                    reader,
+                    container: staged.container,
+                    pipeline,
+                    book_id: 0,
+                    total_pages,
+                };
+
+                return self.ensure_pages_loaded();
+            }
+        }
+
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         let path = chapter.file_path.clone();
@@ -1835,13 +2134,7 @@ impl SolsticeApp {
                 }
 
                 let captured = if let AppView::Manga { reader, .. } = &self.view {
-                    let prefs = ReaderViewPrefs {
-                        spread_mode: reader.spread_mode,
-                        zoom_mode: reader.zoom_mode,
-                        direction: reader.direction,
-                        show_osd: reader.show_osd,
-                        is_fullscreen: reader.is_fullscreen,
-                    };
+                    let prefs = capture_reader_prefs(reader);
                     if let Some(ref info) = reader.chapter_info {
                         if info.chapter_index + 1 < info.all_chapters.len() {
                             Some((
@@ -1929,13 +2222,7 @@ impl SolsticeApp {
                 }
 
                 let captured = if let AppView::Manga { reader, .. } = &self.view {
-                    let prefs = ReaderViewPrefs {
-                        spread_mode: reader.spread_mode,
-                        zoom_mode: reader.zoom_mode,
-                        direction: reader.direction,
-                        show_osd: reader.show_osd,
-                        is_fullscreen: reader.is_fullscreen,
-                    };
+                    let prefs = capture_reader_prefs(reader);
                     if let Some(ref info) = reader.chapter_info {
                         if info.chapter_index > 0 {
                             Some((
@@ -2039,11 +2326,55 @@ impl SolsticeApp {
                 self.ensure_pages_loaded()
             }
             _ => {
-                if let AppView::Manga { reader, .. } = &mut self.view {
+                let is_crop_toggle = matches!(manga_msg, MangaMessage::ToggleAutoCropMargins);
+                let is_pref_change = matches!(
+                    manga_msg,
+                    MangaMessage::ToggleSpreadMode
+                        | MangaMessage::SetLayout(_)
+                        | MangaMessage::ToggleLongStrip
+                        | MangaMessage::SetZoom(_)
+                        | MangaMessage::SetFitMode(_)
+                        | MangaMessage::SetLongStripPadding(_)
+                        | MangaMessage::ToggleAutoCropMargins
+                );
+
+                if let AppView::Manga {
+                    reader, pipeline, ..
+                } = &mut self.view
+                {
                     let _ = reader.update(manga_msg);
+                    if is_crop_toggle {
+                        pipeline.clear_cache();
+                    }
+                    if is_pref_change {
+                        self.reader_layout = reader.layout;
+                        self.reader_fit_mode = reader.fit_mode;
+                        self.long_strip_padding = reader.long_strip_padding;
+                        self.auto_crop_margins = reader.auto_crop_margins;
+                        let _ = self
+                            .db
+                            .set_setting("reader_layout", self.reader_layout.as_setting_str());
+                        let _ = self
+                            .db
+                            .set_setting("reader_fit_mode", self.reader_fit_mode.as_setting_str());
+                        let _ = self.db.set_setting(
+                            "long_strip_padding",
+                            &format!("{:.1}", self.long_strip_padding),
+                        );
+                        let _ = self.db.set_setting(
+                            "auto_crop_margins",
+                            if self.auto_crop_margins { "true" } else { "false" },
+                        );
+                    }
                 } else {
                     return Task::none();
                 }
+
+                if is_crop_toggle {
+                    self.next_chapter_staging = None;
+                    self.next_chapter_prefetch_inflight = None;
+                }
+
                 self.persist_active_manga_progress();
                 self.ensure_pages_loaded()
             }
@@ -2052,6 +2383,9 @@ impl SolsticeApp {
 
     fn ensure_pages_loaded(&mut self) -> Task<AppMessage> {
         let gen = self.load_generation;
+        let mut tasks = Vec::new();
+        let mut all_visible_loaded = true;
+
         if let AppView::Manga {
             reader,
             pipeline,
@@ -2059,35 +2393,241 @@ impl SolsticeApp {
         } = &mut self.view
         {
             let current = reader.current_page;
-            pipeline.request_window_prefetch(current);
+            let auto_crop = reader.auto_crop_margins;
+            pipeline.request_window_prefetch_with_crop(current, auto_crop);
 
             let needed = reader.pages_to_display();
-            let mut tasks = Vec::new();
-
             for idx in needed {
-                if reader.page_data_for(idx).is_none() {
-                    if let Some(cached) = pipeline.get_cached_page(idx) {
+                let has_matching = reader
+                    .page_data_for(idx)
+                    .is_some_and(|p| p.auto_cropped == auto_crop);
+                if !has_matching {
+                    if let Some(cached) = pipeline.get_cached_page_with_crop(idx, auto_crop) {
                         let _ = reader.update(MangaMessage::PageLoaded(cached));
                     } else {
+                        all_visible_loaded = false;
                         let pipe = pipeline.clone();
                         tasks.push(Task::perform(
-                            async move { pipe.load_page(idx).await },
+                            async move { pipe.load_page_with_crop(idx, auto_crop).await },
                             move |res| match res {
                                 Ok(data) => AppMessage::PageDataLoaded {
                                     generation: gen,
                                     page: data,
                                 },
-                                Err(_) => AppMessage::OperationFailed("Failed page load".into()),
+                                Err(e) => AppMessage::OperationFailed(format!(
+                                    "Failed to load page {}: {}",
+                                    idx + 1,
+                                    e
+                                )),
                             },
                         ));
                     }
                 }
             }
-
-            Task::batch(tasks)
         } else {
-            Task::none()
+            return Task::none();
         }
+
+        if all_visible_loaded {
+            tasks.push(self.schedule_background_prefetch());
+        } else {
+            tasks.push(self.maybe_stage_next_chapter());
+        }
+
+        Task::batch(tasks)
+    }
+
+    /// Asynchronously pre-fetch and pre-decode the next 2-3 pages without blocking the active page,
+    /// and stage the first 2-3 pages of the next chapter when near the end.
+    fn schedule_background_prefetch(&mut self) -> Task<AppMessage> {
+        let gen = self.load_generation;
+        let mut tasks = Vec::new();
+
+        if let AppView::Manga {
+            reader,
+            pipeline,
+            ..
+        } = &mut self.view
+        {
+            let auto_crop = reader.auto_crop_margins;
+            let prefetch_indices = reader.prefetch_page_indices();
+
+            for idx in prefetch_indices {
+                let has_matching = reader
+                    .page_data_for(idx)
+                    .is_some_and(|p| p.auto_cropped == auto_crop);
+                if has_matching {
+                    continue;
+                }
+                if let Some(cached) = pipeline.get_cached_page_with_crop(idx, auto_crop) {
+                    let _ = reader.update(MangaMessage::PageLoaded(cached));
+                } else {
+                    let pipe = pipeline.clone();
+                    tasks.push(Task::perform(
+                        async move { pipe.load_page_with_crop(idx, auto_crop).await },
+                        move |res| match res {
+                            Ok(data) => AppMessage::PageDataLoaded {
+                                generation: gen,
+                                page: data,
+                            },
+                            Err(_) => AppMessage::NextChapterPrefetchFailed,
+                        },
+                    ));
+                }
+            }
+        }
+
+        tasks.push(self.maybe_stage_next_chapter());
+        Task::batch(tasks)
+    }
+
+    /// When within the last 2-3 pages of the current chapter, silently pre-fetch and pre-decode
+    /// the first 2-3 pages of the next chapter into the bounded staging cache.
+    fn maybe_stage_next_chapter(&mut self) -> Task<AppMessage> {
+        let gen = self.load_generation;
+        let (is_near_end, auto_crop, remote_next, local_next) =
+            if let AppView::Manga { reader, .. } = &self.view {
+                let remote_next = reader.chapter_info.as_ref().and_then(|info| {
+                    info.all_chapters.get(info.chapter_index + 1).and_then(|ch| {
+                        if ch.external_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                            None
+                        } else {
+                            Some(ch.id.clone())
+                        }
+                    })
+                });
+                let local_next = reader.local_chapter_info.as_ref().and_then(|local| {
+                    local
+                        .all_chapters
+                        .get(local.chapter_index + 1)
+                        .and_then(|ch| {
+                            if BookFormat::from_path(&ch.file_path) == Some(BookFormat::Cbz) {
+                                Some(ch.file_path.clone())
+                            } else {
+                                None
+                            }
+                        })
+                });
+                (
+                    reader.is_near_chapter_end(),
+                    reader.auto_crop_margins,
+                    remote_next,
+                    local_next,
+                )
+            } else {
+                return Task::none();
+            };
+
+        if !is_near_end {
+            return Task::none();
+        }
+
+        if let Some(next_chapter_id) = remote_next {
+            let already_staged = self
+                .next_chapter_staging
+                .as_ref()
+                .is_some_and(|s| s.chapter_id == next_chapter_id && s.generation == gen);
+            let already_inflight = self
+                .next_chapter_prefetch_inflight
+                .as_ref()
+                .is_some_and(|(id, g)| id == &next_chapter_id && *g == gen);
+
+            if already_staged || already_inflight {
+                return Task::none();
+            }
+
+            self.next_chapter_prefetch_inflight = Some((next_chapter_id.clone(), gen));
+            let ch_id_task = next_chapter_id.clone();
+
+            return Task::perform(
+                async move {
+                    let container =
+                        formats::RemoteChapterContainer::open(&ch_id_task, false).await?;
+                    let arc_container: Arc<dyn BookContainer> = Arc::new(container);
+                    let total = arc_container.page_count();
+                    let prefetch_count = total.min(3);
+                    let mut pages = Vec::with_capacity(prefetch_count);
+                    for idx in 0..prefetch_count {
+                        let cont = arc_container.clone();
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            PagePipeline::decode_page_from_container(&*cont, idx, auto_crop)
+                        })
+                        .await;
+                        if let Ok(Ok(page)) = decoded {
+                            pages.push(page);
+                        }
+                    }
+                    Ok::<(Arc<dyn BookContainer>, Vec<PageData>), anyhow::Error>((
+                        arc_container,
+                        pages,
+                    ))
+                },
+                move |res| match res {
+                    Ok((container, pages)) => AppMessage::NextChapterStaged {
+                        generation: gen,
+                        chapter_id: next_chapter_id.clone(),
+                        container,
+                        pages,
+                    },
+                    Err(_) => AppMessage::NextChapterPrefetchFailed,
+                },
+            );
+        }
+
+        if let Some(next_path) = local_next {
+            let staging_key = local_chapter_staging_key(&next_path);
+            let already_staged = self
+                .next_chapter_staging
+                .as_ref()
+                .is_some_and(|s| s.chapter_id == staging_key && s.generation == gen);
+            let already_inflight = self
+                .next_chapter_prefetch_inflight
+                .as_ref()
+                .is_some_and(|(id, g)| id == &staging_key && *g == gen);
+
+            if already_staged || already_inflight {
+                return Task::none();
+            }
+
+            self.next_chapter_prefetch_inflight = Some((staging_key.clone(), gen));
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let (container, _fmt) = formats::open_book(&next_path)?;
+                        let arc_container: Arc<dyn BookContainer> = Arc::from(container);
+                        let total = arc_container.page_count();
+                        let prefetch_count = total.min(3);
+                        let mut pages = Vec::with_capacity(prefetch_count);
+                        for idx in 0..prefetch_count {
+                            if let Ok(page) = PagePipeline::decode_page_from_container(
+                                &*arc_container,
+                                idx,
+                                auto_crop,
+                            ) {
+                                pages.push(page);
+                            }
+                        }
+                        Ok::<(Arc<dyn BookContainer>, Vec<PageData>), anyhow::Error>((
+                            arc_container,
+                            pages,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Next chapter staging join error: {e}"))?
+                },
+                move |res| match res {
+                    Ok((container, pages)) => AppMessage::NextChapterStaged {
+                        generation: gen,
+                        chapter_id: staging_key.clone(),
+                        container,
+                        pages,
+                    },
+                    Err(_) => AppMessage::NextChapterPrefetchFailed,
+                },
+            );
+        }
+
+        Task::none()
     }
 
     // ========================================================================
@@ -2155,10 +2695,12 @@ impl SolsticeApp {
     fn release_active_reader_handles(&mut self) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pending_reader_prefs = None;
+        self.next_chapter_staging = None;
+        self.next_chapter_prefetch_inflight = None;
         self.active_remote_cover_url.clear();
         if let AppView::Manga { pipeline, reader, .. } = &mut self.view {
             pipeline.clear_cache();
-            reader.current_pages_data.clear();
+            reader.clear_cached_handles();
         }
     }
 
@@ -2200,10 +2742,49 @@ impl SolsticeApp {
     }
 }
 
+fn capture_reader_prefs(reader: &MangaReader) -> ReaderViewPrefs {
+    ReaderViewPrefs {
+        layout: reader.layout,
+        spread_mode: reader.spread_mode,
+        fit_mode: reader.fit_mode,
+        zoom_mode: reader.zoom_mode,
+        long_strip_padding: reader.long_strip_padding,
+        auto_crop_margins: reader.auto_crop_margins,
+        direction: reader.direction,
+        show_osd: reader.show_osd,
+        is_fullscreen: reader.is_fullscreen,
+    }
+}
+
 fn apply_reader_prefs(reader: &mut MangaReader, prefs: ReaderViewPrefs) {
+    reader.layout = prefs.layout;
     reader.spread_mode = prefs.spread_mode;
+    reader.fit_mode = prefs.fit_mode;
     reader.zoom_mode = prefs.zoom_mode;
+    reader.long_strip_padding = prefs.long_strip_padding;
+    reader.auto_crop_margins = prefs.auto_crop_margins;
     reader.direction = prefs.direction;
     reader.show_osd = prefs.show_osd;
     reader.is_fullscreen = prefs.is_fullscreen;
+}
+
+fn local_chapter_staging_key(path: &std::path::Path) -> String {
+    format!("local:{}", path.display())
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }

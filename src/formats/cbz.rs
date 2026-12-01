@@ -63,6 +63,9 @@ impl CbzContainer {
             let entry = zip.by_index(i)
                 .context("Failed to inspect ZIP entry")?;
             let name = entry.name();
+            if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
+                continue;
+            }
             if is_valid_image_file(name) {
                 page_entries.push(name.to_string());
             }
@@ -149,34 +152,49 @@ impl BookContainer for CbzContainer {
 }
 
 /// Filter for valid image files inside CBZ archives.
-/// Excludes non-images, macOS metadata artifacts, and hidden files.
+/// Excludes directories, non-images, macOS metadata artifacts, hidden files/folders,
+/// and common metadata files like `ComicInfo.xml` and `Thumbs.db`.
 pub fn is_valid_image_file(name: &str) -> bool {
-    // Exclude macOS archive junk
-    if name.starts_with("__MACOSX/")
-        || name.starts_with("__MACOSX\\")
-        || name.contains("/__MACOSX/")
-        || name.contains("\\__MACOSX\\")
+    if name.is_empty() || name.ends_with('/') || name.ends_with('\\') {
+        return false;
+    }
+
+    let mut file_name = "";
+    for segment in name.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        // Exclude macOS archive junk and hidden files/folders at any nesting depth
+        if segment.eq_ignore_ascii_case("__MACOSX") || segment.starts_with('.') {
+            return false;
+        }
+        file_name = segment;
+    }
+
+    if file_name.is_empty() {
+        return false;
+    }
+
+    // Explicitly exclude common comic/OS metadata files (case-insensitive)
+    if file_name.eq_ignore_ascii_case("ComicInfo.xml")
+        || file_name.eq_ignore_ascii_case("Thumbs.db")
     {
         return false;
     }
 
-    // Exclude hidden files or folders (e.g. .DS_Store, ._page.png)
-    for part in name.split(['/', '\\']) {
-        if part.starts_with('.') {
-            return false;
-        }
-    }
-
-    // Check extension
-    let ext = match name.rsplit_once('.') {
-        Some((_, ext)) => ext.to_ascii_lowercase(),
-        None => return false,
+    // Check extension on filename component only (case-insensitive)
+    let ext = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext,
+        _ => return false,
     };
 
-    matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp"
-    )
+    ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("gif")
+        || ext.eq_ignore_ascii_case("bmp")
+        || ext.eq_ignore_ascii_case("avif")
 }
 
 /// Extract image dimensions efficiently without full pixel buffer decompression when possible.
@@ -347,5 +365,84 @@ mod tests {
             list,
             vec!["page_1.jpg", "page_2.jpg", "page_02.jpg", "page_10.jpg", "page_20.jpg"]
         );
+    }
+
+    #[test]
+    fn test_is_valid_image_file_nested_and_filters() {
+        // Valid nested paths & case-insensitive extensions
+        assert!(is_valid_image_file("Chapter 01/001.jpg"));
+        assert!(is_valid_image_file("Volume 1/Chapter 1.5/page_02.JPEG"));
+        assert!(is_valid_image_file("Manhwa\\Ch01\\strip_01.WebP"));
+        assert!(is_valid_image_file("ch1/003.PNG"));
+        assert!(is_valid_image_file("ch1/004.gif"));
+        assert!(is_valid_image_file("ch1/005.BMP"));
+        assert!(is_valid_image_file("ch1/006.avif"));
+        assert!(is_valid_image_file("ch1/007.AVIF"));
+
+        // Directories & trailing separators
+        assert!(!is_valid_image_file("Chapter 01/"));
+        assert!(!is_valid_image_file("Chapter 01.jpg/"));
+        assert!(!is_valid_image_file("Chapter 01\\"));
+        assert!(!is_valid_image_file(""));
+
+        // __MACOSX in any case/separator/depth
+        assert!(!is_valid_image_file("__MACOSX/01.jpg"));
+        assert!(!is_valid_image_file("__macosx\\01.jpg"));
+        assert!(!is_valid_image_file("Series/__MACOSX/Ch1/01.png"));
+
+        // Dotfiles and dot-folders
+        assert!(!is_valid_image_file(".DS_Store"));
+        assert!(!is_valid_image_file("Ch1/._01.jpg"));
+        assert!(!is_valid_image_file(".hidden/01.jpg"));
+        assert!(!is_valid_image_file("Series/.git/01.png"));
+
+        // Metadata files & non-images
+        assert!(!is_valid_image_file("ComicInfo.xml"));
+        assert!(!is_valid_image_file("Ch1/comicinfo.XML"));
+        assert!(!is_valid_image_file("Thumbs.db"));
+        assert!(!is_valid_image_file("Ch1/THUMBS.DB"));
+        assert!(!is_valid_image_file("folder.jpg/readme.txt"));
+    }
+
+    #[test]
+    fn test_cbz_nested_manhwa_archive_with_directories() -> Result<()> {
+        let img = image::RgbaImage::new(50, 100);
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_buf);
+            let options = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            // Explicit directory entries (common in local manhwa archives)
+            zip.add_directory("Series Name/", options)?;
+            zip.add_directory("Series Name/Chapter 1/", options)?;
+            zip.add_directory("Series Name/Chapter 1.jpg/", options)?;
+
+            // Nested images out of order
+            zip.start_file("Series Name/Chapter 1/10.PNG", options)?;
+            zip.write_all(&png_bytes)?;
+
+            zip.start_file("Series Name/Chapter 1/2.png", options)?;
+            zip.write_all(&png_bytes)?;
+
+            // Metadata & junk files
+            zip.start_file("Series Name/Chapter 1/Thumbs.db", options)?;
+            zip.write_all(b"thumbs")?;
+            zip.start_file("Series Name/comicinfo.xml", options)?;
+            zip.write_all(b"<ComicInfo/>")?;
+            zip.start_file("__macosx/Series Name/Chapter 1/._2.png", options)?;
+            zip.write_all(b"mac")?;
+
+            zip.finish()?;
+        }
+
+        let container = CbzContainer::from_bytes(zip_buf.into_inner())?;
+        assert_eq!(container.page_count(), 2);
+        assert_eq!(container.page_entries[0], "Series Name/Chapter 1/2.png");
+        assert_eq!(container.page_entries[1], "Series Name/Chapter 1/10.PNG");
+        Ok(())
     }
 }

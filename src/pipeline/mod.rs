@@ -41,7 +41,7 @@ impl SpreadPages {
 #[derive(Clone)]
 pub struct PagePipeline {
     container: Arc<dyn BookContainer>,
-    cache: Arc<tokio::sync::Mutex<LruCache<usize, PageData>>>,
+    cache: Arc<tokio::sync::Mutex<LruCache<(usize, bool), PageData>>>,
     epoch: Arc<AtomicU64>,
 }
 
@@ -63,25 +63,30 @@ impl PagePipeline {
         }
     }
 
-    /// Return cached page data if available, without blocking.
+    /// Return cached page data (uncropped) if available, without blocking.
     pub fn get_cached_page(&self, index: usize) -> Option<PageData> {
+        self.get_cached_page_with_crop(index, false)
+    }
+
+    /// Return cached page data for `(index, auto_crop)` if available, without blocking.
+    pub fn get_cached_page_with_crop(&self, index: usize, auto_crop: bool) -> Option<PageData> {
         self.cache
             .try_lock()
             .ok()
-            .and_then(|mut guard| guard.get(&index).cloned())
+            .and_then(|mut guard| guard.get(&(index, auto_crop)).cloned())
     }
 
     /// Return cached page data awaiting the cache lock if needed.
     pub async fn get_cached_page_async(&self, index: usize) -> Option<PageData> {
         let mut guard = self.cache.lock().await;
-        guard.get(&index).cloned()
+        guard.get(&(index, false)).cloned()
     }
 
     /// Check if a page index is currently cached without mutating LRU order.
     pub fn is_cached(&self, index: usize) -> bool {
         self.cache
             .try_lock()
-            .map(|guard| guard.peek(&index).is_some())
+            .map(|guard| guard.peek(&(index, false)).is_some())
             .unwrap_or(false)
     }
 
@@ -90,21 +95,25 @@ impl PagePipeline {
         self.cache.try_lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
-    /// Load and decode a page. If already cached, returns immediately;
-    /// otherwise decodes in background blocking thread pool and inserts into LRU cache.
+    /// Load and decode a page (without auto-crop).
     pub async fn load_page(&self, index: usize) -> Result<PageData> {
-        // Fast path: check if page is already cached
+        self.load_page_with_crop(index, false).await
+    }
+
+    /// Load, optionally auto-crop, and tile-split a page off the UI thread.
+    pub async fn load_page_with_crop(&self, index: usize, auto_crop: bool) -> Result<PageData> {
+        // Fast path: check if page is already cached for this crop mode
         {
             let mut guard = self.cache.lock().await;
-            if let Some(page) = guard.get(&index) {
+            if let Some(page) = guard.get(&(index, auto_crop)) {
                 return Ok(page.clone());
             }
         }
 
-        // Slow path: decode via background blocking worker to avoid blocking tokio runtime
+        // Slow path: decode + process via background blocking worker
         let container = Arc::clone(&self.container);
         let page_data = tokio::task::spawn_blocking(move || {
-            Self::decode_page_from_container(&*container, index)
+            Self::decode_page_from_container(&*container, index, auto_crop)
         })
         .await
         .map_err(|e| anyhow::anyhow!("Background decode task join error for page {index}: {e}"))??;
@@ -112,17 +121,22 @@ impl PagePipeline {
         // Store into cache
         {
             let mut guard = self.cache.lock().await;
-            guard.put(index, page_data.clone());
+            guard.put((index, auto_crop), page_data.clone());
         }
 
         Ok(page_data)
     }
 
-    /// Request sliding-window pre-fetch in background around `current_page`.
+    /// Request sliding-window pre-fetch in background around `current_page` (uncropped).
+    pub fn request_window_prefetch(&self, current_page: usize) {
+        self.request_window_prefetch_with_crop(current_page, false);
+    }
+
+    /// Request sliding-window pre-fetch in background around `current_page` with crop mode.
     ///
     /// Window: `[current.saturating_sub(2) ..= (current + 3).min(total.saturating_sub(1))]`.
     /// Rapid page turns invalidate older pre-fetch jobs via atomic epoch tokens.
-    pub fn request_window_prefetch(&self, current_page: usize) {
+    pub fn request_window_prefetch_with_crop(&self, current_page: usize, auto_crop: bool) {
         let total = self.container.page_count();
         if total == 0 {
             return;
@@ -133,7 +147,7 @@ impl PagePipeline {
 
         let this = self.clone();
         let fut = async move {
-            this.run_prefetch(task_epoch, current_page).await;
+            this.run_prefetch(task_epoch, current_page, auto_crop).await;
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -156,11 +170,11 @@ impl PagePipeline {
         }
 
         let task_epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.run_prefetch(task_epoch, current_page).await;
+        self.run_prefetch(task_epoch, current_page, false).await;
     }
 
     /// Execute the prefetch loop for the given epoch and current page index.
-    async fn run_prefetch(&self, task_epoch: u64, current_page: usize) {
+    async fn run_prefetch(&self, task_epoch: u64, current_page: usize, auto_crop: bool) {
         let total = self.container.page_count();
         if total == 0 {
             return;
@@ -194,14 +208,14 @@ impl PagePipeline {
             // Skip if already in cache
             {
                 let guard = self.cache.lock().await;
-                if guard.peek(&idx).is_some() {
+                if guard.peek(&(idx, auto_crop)).is_some() {
                     continue;
                 }
             }
 
             let container = Arc::clone(&self.container);
             let decode_res = tokio::task::spawn_blocking(move || {
-                Self::decode_page_from_container(&*container, idx)
+                Self::decode_page_from_container(&*container, idx, auto_crop)
             })
             .await;
 
@@ -212,7 +226,7 @@ impl PagePipeline {
 
             if let Ok(Ok(page_data)) = decode_res {
                 let mut guard = self.cache.lock().await;
-                guard.put(idx, page_data);
+                guard.put((idx, auto_crop), page_data);
             }
         }
     }
@@ -221,7 +235,7 @@ impl PagePipeline {
     pub fn is_page_spread(&self, index: usize) -> bool {
         // Check cache first
         if let Ok(guard) = self.cache.try_lock() {
-            if let Some(page) = guard.peek(&index) {
+            if let Some(page) = guard.peek(&(index, false)).or_else(|| guard.peek(&(index, true))) {
                 return page.is_spread;
             }
         }
@@ -311,18 +325,40 @@ impl PagePipeline {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Helper to decode page bytes and dimensions from a container.
-    fn decode_page_from_container(container: &dyn BookContainer, index: usize) -> Result<PageData> {
+    /// Helper to decode, optionally auto-crop, and vertically tile tall strips off the UI thread.
+    pub fn decode_page_from_container(
+        container: &dyn BookContainer,
+        index: usize,
+        auto_crop: bool,
+    ) -> Result<PageData> {
         let bytes = container
             .load_page_bytes(index)
             .with_context(|| format!("Failed to load raw page bytes for page {index}"))?;
+
+        if let Ok(processed) = crate::formats::image_ops::process_page_bytes(
+            &bytes,
+            auto_crop,
+            crate::formats::image_ops::MAX_SAFE_TEXTURE_HEIGHT,
+        ) {
+            let mut page = PageData::new(
+                index,
+                processed.width,
+                processed.height,
+                processed.raw_bytes,
+            );
+            page.auto_cropped = auto_crop;
+            page.tiles = processed.tiles;
+            return Ok(page);
+        }
 
         let (width, height) = match container.get_page_dimensions(index) {
             Ok((w, h)) if w > 0 && h > 0 => (w, h),
             _ => Self::sniff_dimensions(&bytes).unwrap_or((800, 1200)),
         };
 
-        Ok(PageData::new(index, width, height, bytes))
+        let mut page = PageData::new(index, width, height, bytes);
+        page.auto_cropped = auto_crop;
+        Ok(page)
     }
 
     /// Fast image header sniffing to determine width and height without full raster decoding.

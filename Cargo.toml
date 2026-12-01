@@ -17,7 +17,7 @@ iced = { version = "0.13.1", features = ["image", "tokio", "svg"] }
 tokio = { version = "1.43", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 lru = "0.13"
 epub = "2.1"
 serde = { version = "1.0", features = ["derive"] }

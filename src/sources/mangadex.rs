@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -21,8 +21,131 @@ const DEFAULT_UPLOADS_BASE: &str = "https://uploads.mangadex.org";
 const USER_AGENT: &str = "Solstice/0.1 (github.com/solstice/reader)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_LIMIT_DELAY: Duration = Duration::from_millis(200);
+const CHAPTER_FEED_LIMIT: usize = 500;
+const CHAPTER_FEED_MAX_OFFSET: usize = 10_000;
+const MAX_HTTP_ATTEMPTS: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const ERROR_SNIPPET_MAX_CHARS: usize = 300;
 
 static COVER_DOWNLOAD_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// Normalizes a language label or code to a lowercase MangaDex ISO language code.
+///
+/// Returns `None` when the input is `"all"`, `"any"`, empty, or unrecognized so callers
+/// can omit `translatedLanguage[]` from `/manga/{id}/feed` queries.
+pub fn normalize_language_code(lang: &str) -> Option<String> {
+    let normalized = lang.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "all" | "any" | "all languages" | "*"
+        )
+    {
+        return None;
+    }
+
+    let mapped = match normalized.as_str() {
+        "english" | "eng" => Some("en"),
+        "japanese" | "jpn" | "jp" => Some("ja"),
+        "japanese (romanized)" | "ja-ro" => Some("ja-ro"),
+        "spanish" | "español" | "espanol" | "spa" => Some("es"),
+        "spanish (la)" | "latin american spanish" | "es-la" => Some("es-la"),
+        "french" | "français" | "francais" | "fra" | "fre" => Some("fr"),
+        "german" | "deutsch" | "deu" | "ger" => Some("de"),
+        "portuguese" | "portuguese (br)" | "brazilian portuguese" | "português" | "portugues"
+        | "pt-br" | "por" => Some("pt-br"),
+        "portuguese (pt)" | "european portuguese" => Some("pt"),
+        "korean" | "kor" | "kr" => Some("ko"),
+        "korean (romanized)" | "ko-ro" => Some("ko-ro"),
+        "chinese" | "chinese (simplified)" | "zho" | "chi" | "cn" => Some("zh"),
+        "chinese (traditional)" | "zh-hk" => Some("zh-hk"),
+        "chinese (romanized)" | "zh-ro" => Some("zh-ro"),
+        "italian" | "italiano" | "ita" => Some("it"),
+        "russian" | "rus" => Some("ru"),
+        "indonesian" | "bahasa indonesia" | "ind" => Some("id"),
+        "vietnamese" | "vie" => Some("vi"),
+        "thai" | "tha" => Some("th"),
+        "polish" | "pol" => Some("pl"),
+        "turkish" | "tur" => Some("tr"),
+        "arabic" | "ara" => Some("ar"),
+        "dutch" | "nld" | "dut" => Some("nl"),
+        "ukrainian" | "ukr" => Some("uk"),
+        _ => None,
+    };
+
+    if let Some(code) = mapped {
+        return Some(code.to_string());
+    }
+
+    // Accept valid lowercase ISO-like language codes: `xx`, `xxx`, `xx-yy`, `xx-yyyy`
+    let mut parts = normalized.split('-');
+    let primary = parts.next()?;
+    let primary_ok = (2..=3).contains(&primary.len())
+        && primary.chars().all(|c| c.is_ascii_lowercase());
+    if !primary_ok {
+        return None;
+    }
+
+    match (parts.next(), parts.next()) {
+        (None, _) => Some(normalized),
+        (Some(subtag), None)
+            if (2..=4).contains(&subtag.len())
+                && subtag
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) =>
+        {
+            Some(normalized)
+        }
+        _ => None,
+    }
+}
+
+fn truncate_snippet(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "<empty body>".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> (Option<Duration>, Option<String>) {
+    let raw = headers
+        .get("x-ratelimit-retry-after")
+        .or_else(|| headers.get(reqwest::header::RETRY_AFTER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let duration = raw.as_deref().and_then(|val| {
+        let parsed = val.parse::<u64>().ok()?;
+        let wait_secs = if parsed > 1_000_000_000 {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            parsed.saturating_sub(now_secs).max(1)
+        } else {
+            parsed.max(1)
+        };
+        Some(Duration::from_secs(wait_secs.min(MAX_RETRY_AFTER_SECS)))
+    });
+
+    (duration, raw)
+}
+
+fn format_retry_after_suffix(raw: Option<&str>) -> String {
+    match raw {
+        Some(val) => format!(" [retry-after={val}]"),
+        None => String::new(),
+    }
+}
 
 /// Provider implementation for MangaDex (https://mangadex.org)
 pub struct MangaDexProvider {
@@ -88,6 +211,80 @@ impl MangaDexProvider {
         *last = Some(Instant::now());
     }
 
+    /// Shared HTTP GET helper with polite rate limiting, bounded 429/transient retries,
+    /// and direct, unmasked error reporting (HTTP status, retry-after header, body snippet, serde/reqwest error).
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        action: &str,
+    ) -> Result<T> {
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            self.rate_limit().await;
+
+            let mut req = self.client.get(url);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt < MAX_HTTP_ATTEMPTS && (e.is_timeout() || e.is_connect()) {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "MangaDex {action} network error ({url}): {e}"
+                    ));
+                }
+            };
+
+            let status = resp.status();
+            let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
+            let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let body = resp.text().await.unwrap_or_default();
+                if attempt < MAX_HTTP_ATTEMPTS {
+                    let wait = retry_dur
+                        .unwrap_or_else(|| Duration::from_secs((u64::from(attempt) * 2).min(MAX_RETRY_AFTER_SECS)));
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                return Err(anyhow::anyhow!(
+                    "MangaDex {action} rate-limited (HTTP {status}) for {url}{retry_suffix}: {snippet}"
+                ));
+            }
+
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if status.is_server_error() && attempt < MAX_HTTP_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    continue;
+                }
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                return Err(anyhow::anyhow!(
+                    "MangaDex {action} failed with HTTP {status} for {url}{retry_suffix}: {snippet}"
+                ));
+            }
+
+            let body = resp.text().await.map_err(|e| {
+                anyhow::anyhow!("MangaDex {action} failed reading response body for {url}: {e}")
+            })?;
+
+            return serde_json::from_str::<T>(&body).map_err(|e| {
+                let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                anyhow::anyhow!(
+                    "MangaDex {action} JSON decode failed for {url}: {e} | body: {snippet}"
+                )
+            });
+        }
+    }
+
     /// Helper to fetch and cache a manga cover image locally.
     ///
     /// If `<cache_dir>/{manga_id}.jpg` already exists and is not empty, returns the path immediately.
@@ -116,8 +313,7 @@ impl MangaDexProvider {
         let sem = COVER_DOWNLOAD_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(4));
         let _permit = sem.acquire().await.ok();
 
-        // Retry once on 429 / timeout with a 1-second backoff
-        let mut attempts = 0;
+        let mut attempts: u32 = 0;
         let bytes = loop {
             attempts += 1;
             self.rate_limit().await;
@@ -125,63 +321,77 @@ impl MangaDexProvider {
             let req_res = self.client.get(cover_url).send().await;
             match req_res {
                 Ok(resp) => {
-                    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempts <= 2 {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
+                    let status = resp.status();
+                    let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
+                    let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
+
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        let body = resp.text().await.unwrap_or_default();
+                        if attempts < MAX_HTTP_ATTEMPTS {
+                            let wait = retry_dur.unwrap_or_else(|| {
+                                Duration::from_secs((u64::from(attempts) * 2).min(MAX_RETRY_AFTER_SECS))
+                            });
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                        anyhow::bail!(
+                            "MangaDex cover download rate-limited (HTTP {status}) for '{cover_url}'{retry_suffix}: {snippet}"
+                        );
                     }
-                    match resp.error_for_status() {
-                        Ok(success_resp) => match success_resp.bytes().await {
-                            Ok(b) => break b,
-                            Err(_e) if attempts <= 2 => {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                continue;
-                            }
-                            Err(e) => {
-                                return Err(e).with_context(|| {
-                                    format!("Failed to read cover bytes for '{}'", manga_id)
-                                });
-                            }
-                        },
-                        Err(_e) if attempts <= 2 => {
+
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        if status.is_server_error() && attempts < MAX_HTTP_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
+                        anyhow::bail!(
+                            "MangaDex cover download failed with HTTP {status} for '{cover_url}'{retry_suffix}: {snippet}"
+                        );
+                    }
+
+                    match resp.bytes().await {
+                        Ok(b) => break b,
+                        Err(_e) if attempts < MAX_HTTP_ATTEMPTS => {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             continue;
                         }
                         Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("MangaDex cover download returned HTTP error for '{}'", cover_url)
-                            });
+                            anyhow::bail!(
+                                "Failed to read cover bytes for manga '{manga_id}' from '{cover_url}': {e}"
+                            );
                         }
                     }
                 }
-                Err(_e) if attempts <= 2 => {
+                Err(_e) if attempts < MAX_HTTP_ATTEMPTS => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("Failed to download cover from '{}'", cover_url)
-                    });
+                    anyhow::bail!(
+                        "Failed to download cover for manga '{manga_id}' from '{cover_url}': {e}"
+                    );
                 }
             }
         };
 
         if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("Failed to create cache directory '{:?}'", parent))?;
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                anyhow::anyhow!("Failed to create cover cache directory '{parent:?}': {e}")
+            })?;
         }
 
-        tokio::fs::write(&file_path, &bytes)
-            .await
-            .with_context(|| format!("Failed to write cover cache file '{:?}'", file_path))?;
+        tokio::fs::write(&file_path, &bytes).await.map_err(|e| {
+            anyhow::anyhow!("Failed to write cover cache file '{file_path:?}': {e}")
+        })?;
 
         Ok(file_path)
     }
 
     /// Helper to fetch a single manga metadata item.
     async fn fetch_single_manga(&self, manga_id: &str) -> Result<MangaItem> {
-        self.rate_limit().await;
-
         let url = format!("{}/manga/{}", self.base_url, manga_id);
         let params = [
             ("includes[]", "cover_art"),
@@ -189,22 +399,9 @@ impl MangaDexProvider {
             ("includes[]", "artist"),
         ];
 
-        let response = self
-            .client
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .with_context(|| format!("Failed to fetch manga '{}' from MangaDex", manga_id))?;
-
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("MangaDex returned error for manga '{}'", manga_id))?;
-
-        let parsed: SingleMangaResponse = response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse JSON for manga '{}'", manga_id))?;
+        let parsed: SingleMangaResponse = self
+            .get_json(&url, &params, &format!("manga '{manga_id}'"))
+            .await?;
 
         let data = parsed
             .data
@@ -227,15 +424,13 @@ impl SourceProvider for MangaDexProvider {
     }
 
     async fn get_popular(&self, page: u32) -> Result<Vec<MangaItem>> {
-        self.rate_limit().await;
-
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
         let url = format!("{}/manga", self.base_url);
         let params = [
             ("limit", "24"),
-            ("offset", &offset_str),
+            ("offset", offset_str.as_str()),
             ("includes[]", "cover_art"),
             ("includes[]", "author"),
             ("includes[]", "artist"),
@@ -244,22 +439,7 @@ impl SourceProvider for MangaDexProvider {
             ("contentRating[]", "suggestive"),
         ];
 
-        let response = self
-            .client
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .context("Failed to request popular manga from MangaDex")?;
-
-        let response = response
-            .error_for_status()
-            .context("MangaDex API returned error status for popular manga")?;
-
-        let parsed: MangaListResponse = response
-            .json()
-            .await
-            .context("Failed to parse MangaDex popular manga response")?;
+        let parsed: MangaListResponse = self.get_json(&url, &params, "popular manga").await?;
 
         let items = parsed
             .data
@@ -271,15 +451,13 @@ impl SourceProvider for MangaDexProvider {
     }
 
     async fn get_latest(&self, page: u32) -> Result<Vec<MangaItem>> {
-        self.rate_limit().await;
-
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
         let url = format!("{}/manga", self.base_url);
         let params = [
             ("limit", "24"),
-            ("offset", &offset_str),
+            ("offset", offset_str.as_str()),
             ("includes[]", "cover_art"),
             ("includes[]", "author"),
             ("includes[]", "artist"),
@@ -288,22 +466,7 @@ impl SourceProvider for MangaDexProvider {
             ("contentRating[]", "suggestive"),
         ];
 
-        let response = self
-            .client
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .context("Failed to request latest manga from MangaDex")?;
-
-        let response = response
-            .error_for_status()
-            .context("MangaDex API returned error status for latest manga")?;
-
-        let parsed: MangaListResponse = response
-            .json()
-            .await
-            .context("Failed to parse MangaDex latest manga response")?;
+        let parsed: MangaListResponse = self.get_json(&url, &params, "latest manga").await?;
 
         let items = parsed
             .data
@@ -315,15 +478,13 @@ impl SourceProvider for MangaDexProvider {
     }
 
     async fn search(&self, query: &str, page: u32) -> Result<Vec<MangaItem>> {
-        self.rate_limit().await;
-
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
         let url = format!("{}/manga", self.base_url);
         let params = [
             ("limit", "24"),
-            ("offset", &offset_str),
+            ("offset", offset_str.as_str()),
             ("includes[]", "cover_art"),
             ("includes[]", "author"),
             ("includes[]", "artist"),
@@ -332,22 +493,9 @@ impl SourceProvider for MangaDexProvider {
             ("contentRating[]", "suggestive"),
         ];
 
-        let response = self
-            .client
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .with_context(|| format!("Failed to search manga for query '{}'", query))?;
-
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("MangaDex API returned error status for search '{}'", query))?;
-
-        let parsed: MangaListResponse = response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse MangaDex search response for '{}'", query))?;
+        let parsed: MangaListResponse = self
+            .get_json(&url, &params, &format!("search '{query}'"))
+            .await?;
 
         let items = parsed
             .data
@@ -366,49 +514,40 @@ impl SourceProvider for MangaDexProvider {
     }
 
     async fn get_chapters(&self, manga_id: &str, lang: Option<&str>) -> Result<Vec<ChapterItem>> {
-        let language = lang
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.preferred_language());
+        let normalized_lang = match lang {
+            Some(explicit) => normalize_language_code(explicit),
+            None => normalize_language_code(&self.preferred_language()),
+        };
         let url = format!("{}/manga/{}/feed", self.base_url, manga_id);
+        let limit_str = CHAPTER_FEED_LIMIT.to_string();
 
         let mut chapters = Vec::new();
         let mut offset: usize = 0;
 
         loop {
-            if offset >= 2000 {
+            if offset >= CHAPTER_FEED_MAX_OFFSET {
                 break;
             }
 
-            self.rate_limit().await;
-
             let offset_str = offset.to_string();
-            let params = [
-                ("limit", "100"),
+            let mut params: Vec<(&str, &str)> = vec![
+                ("limit", limit_str.as_str()),
                 ("offset", offset_str.as_str()),
-                ("translatedLanguage[]", language.as_str()),
                 ("order[chapter]", "asc"),
                 ("contentRating[]", "safe"),
                 ("contentRating[]", "suggestive"),
             ];
+            if let Some(ref lang_code) = normalized_lang {
+                params.push(("translatedLanguage[]", lang_code.as_str()));
+            }
 
-            let response = self
-                .client
-                .get(&url)
-                .query(&params)
-                .send()
-                .await
-                .with_context(|| format!("Failed to fetch chapters for manga '{}'", manga_id))?;
-
-            let response = response
-                .error_for_status()
-                .with_context(|| format!("MangaDex API returned error for chapters feed of '{}'", manga_id))?;
-
-            let parsed: ChapterFeedResponse = response
-                .json()
-                .await
-                .with_context(|| format!("Failed to parse chapter feed JSON for manga '{}'", manga_id))?;
+            let parsed: ChapterFeedResponse = self
+                .get_json(
+                    &url,
+                    &params,
+                    &format!("chapters feed for manga '{manga_id}' (offset={offset})"),
+                )
+                .await?;
 
             let fetched_count = parsed.data.len();
             let total = parsed.total.unwrap_or(0);
@@ -420,36 +559,25 @@ impl SourceProvider for MangaDexProvider {
                     .map(|d| parse_chapter_data(d, manga_id)),
             );
 
-            if fetched_count < 100 || (total > 0 && offset + fetched_count >= total) {
+            if fetched_count == 0
+                || fetched_count < CHAPTER_FEED_LIMIT
+                || (total > 0 && offset + fetched_count >= total)
+            {
                 break;
             }
 
-            offset += 100;
+            offset += CHAPTER_FEED_LIMIT;
         }
 
         Ok(chapters)
     }
 
     async fn get_page_urls(&self, chapter_id: &str) -> Result<Vec<String>> {
-        self.rate_limit().await;
-
         let url = format!("{}/at-home/server/{}", self.base_url, chapter_id);
 
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to request at-home server for chapter '{}'", chapter_id))?;
-
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("MangaDex at-home API returned error for chapter '{}'", chapter_id))?;
-
-        let parsed: AtHomeResponse = response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse at-home response for chapter '{}'", chapter_id))?;
+        let parsed: AtHomeResponse = self
+            .get_json(&url, &[], &format!("at-home server for chapter '{chapter_id}'"))
+            .await?;
 
         Ok(parse_at_home_data(parsed))
     }
@@ -459,9 +587,54 @@ impl SourceProvider for MangaDexProvider {
 // DTOs & PARSING HELPERS
 // ============================================================================
 
+/// Deserializes `null` as `T::default()` so nullable MangaDex API fields never fail decoding.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// Deserializes a nullable map of string -> nullable string, dropping entries whose value is `null`.
+fn deserialize_null_string_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<HashMap<String, Option<String>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .collect())
+}
+
+/// Deserializes a nullable list of nullable string maps (e.g. `altTitles`), dropping null map values.
+fn deserialize_null_string_map_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<Option<HashMap<String, Option<String>>>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            m.into_iter()
+                .filter_map(|(k, v)| v.map(|val| (k, val)))
+                .collect()
+        })
+        .collect())
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct MangaListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     data: Vec<MangaData>,
 }
 
@@ -474,27 +647,27 @@ struct SingleMangaResponse {
 #[derive(Debug, Deserialize, Default)]
 #[allow(dead_code)]
 pub(crate) struct MangaData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     pub item_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attributes: MangaAttributes,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub relationships: Vec<Relationship>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct MangaAttributes {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string_map")]
     pub title: HashMap<String, String>,
-    #[serde(default, rename = "altTitles")]
+    #[serde(default, rename = "altTitles", deserialize_with = "deserialize_null_string_map_vec")]
     pub alt_titles: Vec<HashMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string_map")]
     pub description: HashMap<String, String>,
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<TagData>,
     #[serde(default, rename = "latestUploadedChapter")]
     pub latest_uploaded_chapter: Option<String>,
@@ -503,24 +676,24 @@ pub(crate) struct MangaAttributes {
 #[derive(Debug, Deserialize, Default)]
 #[allow(dead_code)]
 pub(crate) struct TagData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attributes: TagAttributes,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct TagAttributes {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string_map")]
     pub name: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 #[allow(dead_code)]
 pub(crate) struct Relationship {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     pub rel_type: String,
     #[serde(default)]
     pub attributes: Option<serde_json::Value>,
@@ -528,7 +701,7 @@ pub(crate) struct Relationship {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct ChapterFeedResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub data: Vec<ChapterData>,
     #[serde(default)]
     pub total: Option<usize>,
@@ -537,13 +710,13 @@ pub(crate) struct ChapterFeedResponse {
 #[derive(Debug, Deserialize, Default)]
 #[allow(dead_code)]
 pub(crate) struct ChapterData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     pub item_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attributes: ChapterAttributes,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub relationships: Vec<Relationship>,
 }
 
@@ -562,11 +735,13 @@ pub(crate) struct ChapterAttributes {
     pub publish_at: Option<String>,
     #[serde(default)]
     pub pages: Option<usize>,
+    #[serde(default, rename = "externalUrl")]
+    pub external_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct AtHomeResponse {
-    #[serde(rename = "baseUrl", default)]
+    #[serde(rename = "baseUrl", default, deserialize_with = "deserialize_null_default")]
     pub base_url: String,
     #[serde(default)]
     pub chapter: Option<AtHomeChapterData>,
@@ -574,11 +749,11 @@ pub(crate) struct AtHomeResponse {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct AtHomeChapterData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hash: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub data: Vec<String>,
-    #[serde(default, rename = "dataSaver")]
+    #[serde(default, rename = "dataSaver", deserialize_with = "deserialize_null_default")]
     pub data_saver: Vec<String>,
 }
 
@@ -713,6 +888,12 @@ pub(crate) fn parse_chapter_data(data: ChapterData, manga_id: &str) -> ChapterIt
         .unwrap_or("")
         .to_string();
 
+    let external_url = data
+        .attributes
+        .external_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
     ChapterItem {
         id: data.id,
         manga_id: manga_id.to_string(),
@@ -722,6 +903,7 @@ pub(crate) fn parse_chapter_data(data: ChapterData, manga_id: &str) -> ChapterIt
         publish_date,
         downloaded: false,
         read: false,
+        external_url,
     }
 }
 
@@ -1087,5 +1269,91 @@ pub(crate) mod tests {
         let without_total: ChapterFeedResponse =
             serde_json::from_str(r#"{"data": []}"#).expect("Should parse without total");
         assert_eq!(without_total.total, None);
+    }
+
+    #[test]
+    fn test_normalize_language_code() {
+        assert_eq!(normalize_language_code("English"), Some("en".to_string()));
+        assert_eq!(normalize_language_code("  japanese  "), Some("ja".to_string()));
+        assert_eq!(normalize_language_code("Portuguese"), Some("pt-br".to_string()));
+        assert_eq!(normalize_language_code("Spanish"), Some("es".to_string()));
+        assert_eq!(normalize_language_code("French"), Some("fr".to_string()));
+        assert_eq!(normalize_language_code("German"), Some("de".to_string()));
+        assert_eq!(normalize_language_code("Korean"), Some("ko".to_string()));
+        assert_eq!(normalize_language_code("Chinese"), Some("zh".to_string()));
+        assert_eq!(normalize_language_code("en"), Some("en".to_string()));
+        assert_eq!(normalize_language_code("PT-BR"), Some("pt-br".to_string()));
+        assert_eq!(normalize_language_code("ja-ro"), Some("ja-ro".to_string()));
+        assert_eq!(normalize_language_code("all"), None);
+        assert_eq!(normalize_language_code("All"), None);
+        assert_eq!(normalize_language_code("any"), None);
+        assert_eq!(normalize_language_code("   "), None);
+        assert_eq!(normalize_language_code("not a valid language!"), None);
+    }
+
+    #[test]
+    fn test_external_url_and_nullable_json_fields() {
+        let json = r#"{
+            "data": [
+                {
+                    "id": null,
+                    "type": null,
+                    "attributes": {
+                        "volume": null,
+                        "chapter": "10",
+                        "title": null,
+                        "translatedLanguage": null,
+                        "publishAt": null,
+                        "pages": 0,
+                        "externalUrl": "  https://mangaplus.shueisha.co.jp/viewer/12345  "
+                    },
+                    "relationships": null
+                },
+                {
+                    "id": "ch-empty-ext",
+                    "attributes": {
+                        "chapter": "11",
+                        "externalUrl": "   "
+                    }
+                },
+                {
+                    "id": "ch-null-attrs",
+                    "attributes": null
+                }
+            ],
+            "total": null
+        }"#;
+
+        let parsed: ChapterFeedResponse =
+            serde_json::from_str(json).expect("Nullable chapter fields should deserialize");
+        assert_eq!(parsed.data.len(), 3);
+
+        let items: Vec<ChapterItem> = parsed
+            .data
+            .into_iter()
+            .map(|d| parse_chapter_data(d, "manga-ext"))
+            .collect();
+
+        assert_eq!(
+            items[0].external_url.as_deref(),
+            Some("https://mangaplus.shueisha.co.jp/viewer/12345")
+        );
+        assert_eq!(items[1].external_url, None);
+        assert_eq!(items[2].chapter_number, "0");
+        assert_eq!(items[2].external_url, None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-retry-after", "3".parse().unwrap());
+        let (dur, raw) = parse_retry_after(&headers);
+        assert_eq!(dur, Some(Duration::from_secs(3)));
+        assert_eq!(raw.as_deref(), Some("3"));
+
+        // Capped at MAX_RETRY_AFTER_SECS (10s)
+        headers.insert("x-ratelimit-retry-after", "120".parse().unwrap());
+        let (dur_capped, _) = parse_retry_after(&headers);
+        assert_eq!(dur_capped, Some(Duration::from_secs(MAX_RETRY_AFTER_SECS)));
     }
 }

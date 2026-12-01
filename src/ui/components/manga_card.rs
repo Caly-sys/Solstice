@@ -19,6 +19,21 @@ use crate::ui::theme;
 pub const CARD_WIDTH: f32 = 168.0;
 pub const CARD_HEIGHT: f32 = 252.0; // 2:3 aspect ratio
 
+/// Subtle top-down dark linear gradient scrim behind card titles for crisp legibility over bright covers.
+fn top_title_scrim_style(_t: &iced::Theme) -> container::Style {
+    let gradient = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+        .add_stop(0.0, theme::from_hex_alpha(0x0A090F, 0.88))
+        .add_stop(0.62, theme::from_hex_alpha(0x0A090F, 0.55))
+        .add_stop(1.0, theme::from_hex_alpha(0x0A090F, 0.0));
+
+    container::Style {
+        background: Some(Background::Gradient(iced::Gradient::Linear(gradient))),
+        border: Border::default(),
+        text_color: Some(iced::Color::WHITE),
+        shadow: iced::Shadow::default(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CardMessage {
     OpenBook(i64),
@@ -71,24 +86,19 @@ pub fn view_local_card<'a, Message: 'a + Clone + 'static>(
         row![
             text(&book.title)
                 .size(12)
-                .color(theme::TEXT_PRIMARY)
+                .color(iced::Color::WHITE)
                 .line_height(1.2)
                 .shaping(text::Shaping::Advanced)
         ]
         .padding(iced::Padding {
-            top: 6.0,
-            bottom: 12.0,
+            top: 8.0,
+            bottom: 18.0,
             left: 8.0,
             right: 8.0,
         }),
     )
     .width(Length::Fill)
-    .style(|_t| container::Style {
-        background: Some(Background::Color(theme::from_hex_alpha(0x0A090F, 0.88))),
-        border: Border::default(),
-        text_color: Some(theme::TEXT_PRIMARY),
-        shadow: iced::Shadow::default(),
-    });
+    .style(top_title_scrim_style);
 
     // 3. Bottom Layer: Unread / Chapter count badges in Solstice Violet + Quick Actions on hover
     let format_badge = container(
@@ -251,7 +261,7 @@ pub fn view_online_card<'a, Message: 'a + Clone + 'static>(
     let mut top_col = column![
         text(&manga.title)
             .size(12)
-            .color(theme::TEXT_PRIMARY)
+            .color(iced::Color::WHITE)
             .line_height(1.2)
             .shaping(text::Shaping::Advanced),
     ];
@@ -261,7 +271,7 @@ pub fn view_online_card<'a, Message: 'a + Clone + 'static>(
             top_col = top_col.push(
                 text(author)
                     .size(10)
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::TEXT_SECONDARY)
                     .shaping(text::Shaping::Advanced),
             );
         }
@@ -269,19 +279,14 @@ pub fn view_online_card<'a, Message: 'a + Clone + 'static>(
 
     let top_overlay = container(
         top_col.padding(iced::Padding {
-            top: 6.0,
-            bottom: 8.0,
+            top: 8.0,
+            bottom: 16.0,
             left: 8.0,
             right: 8.0,
         })
     )
     .width(Length::Fill)
-    .style(|_t| container::Style {
-        background: Some(Background::Color(theme::from_hex_alpha(0x0A090F, 0.88))),
-        border: Border::default(),
-        text_color: Some(theme::TEXT_PRIMARY),
-        shadow: iced::Shadow::default(),
-    });
+    .style(top_title_scrim_style);
 
     // 3. Bottom Layer: MangaDex badge + Status Badge (NO raw UUIDs!)
     let source_badge = container(
@@ -411,24 +416,19 @@ pub fn view_series_card_with_delete<'a, Message: 'a + Clone + 'static>(
         row![
             text(&series.series.title)
                 .size(12)
-                .color(theme::TEXT_PRIMARY)
+                .color(iced::Color::WHITE)
                 .line_height(1.2)
                 .shaping(text::Shaping::Advanced)
         ]
         .padding(iced::Padding {
-            top: 6.0,
-            bottom: 12.0,
+            top: 8.0,
+            bottom: 18.0,
             left: 8.0,
             right: 8.0,
         }),
     )
     .width(Length::Fill)
-    .style(|_t| container::Style {
-        background: Some(Background::Color(theme::from_hex_alpha(0x0A090F, 0.88))),
-        border: Border::default(),
-        text_color: Some(theme::TEXT_PRIMARY),
-        shadow: iced::Shadow::default(),
-    });
+    .style(top_title_scrim_style);
 
     // 3. Bottom Layer: Chapter count badge in Solstice Violet + Favorite indicator
     let ch_count = series.chapters.len();

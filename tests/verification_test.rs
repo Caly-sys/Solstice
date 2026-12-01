@@ -16,25 +16,13 @@ fn test_manga_reader_full_lifecycle() {
     let _ = reader.view();
 
     // Load page 0
-    let page0 = types::PageData {
-        page_index: 0,
-        width: 800,
-        height: 1200,
-        is_spread: false,
-        raw_bytes: Arc::new(vec![0; 64]),
-    };
+    let page0 = types::PageData::new(0, 800, 1200, vec![0; 64]);
     let _ = reader.update(manga::MangaMessage::PageLoaded(page0));
     assert_eq!(reader.current_pages_data.len(), 1);
     let _ = reader.view();
 
     // Load page 1
-    let page1 = types::PageData {
-        page_index: 1,
-        width: 800,
-        height: 1200,
-        is_spread: false,
-        raw_bytes: Arc::new(vec![0; 64]),
-    };
+    let page1 = types::PageData::new(1, 800, 1200, vec![0; 64]);
     let _ = reader.update(manga::MangaMessage::PageLoaded(page1));
 
     // Test Double Spread Mode with RTL (manga default)
@@ -52,13 +40,7 @@ fn test_manga_reader_full_lifecycle() {
     let _ = reader.view();
 
     // Test Wide Spread automatic single render
-    let spread_page = types::PageData {
-        page_index: 0,
-        width: 1600,
-        height: 1200,
-        is_spread: true,
-        raw_bytes: Arc::new(vec![0; 64]),
-    };
+    let spread_page = types::PageData::new(0, 1600, 1200, vec![0; 64]);
     let _ = reader.update(manga::MangaMessage::PageLoaded(spread_page));
     // Even in Double spread mode, wide page renders as single!
     assert_eq!(reader.pages_to_display(), vec![0]);
