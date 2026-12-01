@@ -105,7 +105,8 @@ pub fn view_shell<'a, Message: 'a + Clone + 'static>(
             }),
             container(content)
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .clip(true),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -119,6 +120,7 @@ pub fn view_shell<'a, Message: 'a + Clone + 'static>(
         container(main_content)
             .width(Length::Fill)
             .height(Length::Fill)
+            .clip(true)
             .style(theme::deep_container),
     ]
     .width(Length::Fill)

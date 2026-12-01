@@ -55,19 +55,55 @@ impl CbzContainer {
     }
 
     fn from_source(source: ArchiveSource, path: Option<PathBuf>) -> Result<Self> {
-        let mut zip = zip::ZipArchive::new(source)
-            .context("Failed to read ZIP archive central directory")?;
+        let mut zip = match zip::ZipArchive::new(source) {
+            Ok(z) => z,
+            Err(zip::result::ZipError::UnsupportedArchive(msg)) => {
+                anyhow::bail!(
+                    "Unsupported CBZ/ZIP archive format or compression method: {}",
+                    msg
+                );
+            }
+            Err(e) => {
+                return Err(e).context("Failed to read ZIP archive central directory");
+            }
+        };
 
         let mut page_entries = Vec::new();
         for i in 0..zip.len() {
-            let entry = zip.by_index(i)
-                .context("Failed to inspect ZIP entry")?;
-            let name = entry.name();
-            if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
-                continue;
-            }
-            if is_valid_image_file(name) {
-                page_entries.push(name.to_string());
+            let unsupported_msg = match zip.by_index(i) {
+                Ok(entry) => {
+                    let name = entry.name();
+                    if !entry.is_dir()
+                        && !name.ends_with('/')
+                        && !name.ends_with('\\')
+                        && is_valid_image_file(name)
+                    {
+                        page_entries.push(name.to_string());
+                    }
+                    None
+                }
+                Err(zip::result::ZipError::UnsupportedArchive(msg)) => Some(msg),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Failed to inspect ZIP entry #{}", i));
+                }
+            };
+
+            if let Some(msg) = unsupported_msg {
+                if let Ok(raw) = zip.by_index_raw(i) {
+                    let name = raw.name().to_string();
+                    let method = raw.compression();
+                    anyhow::bail!(
+                        "Unsupported CBZ/ZIP compression method ({:?}) in entry '{}': {}",
+                        method,
+                        name,
+                        msg
+                    );
+                }
+                anyhow::bail!(
+                    "Unsupported CBZ/ZIP compression method in entry #{}: {}",
+                    i,
+                    msg
+                );
             }
         }
 
@@ -87,32 +123,78 @@ impl CbzContainer {
 
         let mut archive = self.archive.lock()
             .map_err(|_| anyhow::anyhow!("ZipArchive mutex was poisoned"))?;
-        let file = archive.by_name(entry_name)
-            .with_context(|| format!("Entry {:?} not found in CBZ archive", entry_name))?;
+        let read_result: Result<Vec<u8>, &'static str> = match archive.by_name(entry_name) {
+            Ok(file) => {
+                let compression = file.compression();
 
-        if file.size() > MAX_PAGE_BYTES {
-            anyhow::bail!(
-                "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
-                entry_name,
-                MAX_PAGE_BYTES
-            );
+                if file.size() > MAX_PAGE_BYTES {
+                    return Err(anyhow::anyhow!(
+                        "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
+                        entry_name,
+                        MAX_PAGE_BYTES
+                    ));
+                }
+
+                let mut data = Vec::with_capacity((file.size().min(MAX_PAGE_BYTES)) as usize);
+                if let Err(e) = file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut data) {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Failed to read data for '{}' (compression method: {:?})",
+                            entry_name, compression
+                        )
+                    });
+                }
+
+                if data.len() as u64 > MAX_PAGE_BYTES {
+                    return Err(anyhow::anyhow!(
+                        "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
+                        entry_name,
+                        MAX_PAGE_BYTES
+                    ));
+                }
+
+                Ok(data)
+            }
+            Err(zip::result::ZipError::UnsupportedArchive(msg)) => Err(msg),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Entry {:?} not found in CBZ archive", entry_name));
+            }
+        };
+
+        match read_result {
+            Ok(data) => Ok(data),
+            Err(msg) => {
+                if let Some(method) = find_entry_compression(&mut archive, entry_name) {
+                    anyhow::bail!(
+                        "Unsupported CBZ/ZIP compression method ({:?}) in entry '{}': {}",
+                        method,
+                        entry_name,
+                        msg
+                    );
+                }
+                anyhow::bail!(
+                    "Unsupported CBZ/ZIP compression method in entry '{}': {}",
+                    entry_name,
+                    msg
+                );
+            }
         }
-
-        let mut data = Vec::with_capacity((file.size().min(MAX_PAGE_BYTES)) as usize);
-        file.take(MAX_PAGE_BYTES + 1)
-            .read_to_end(&mut data)
-            .with_context(|| format!("Failed to read data for {:?}", entry_name))?;
-
-        if data.len() as u64 > MAX_PAGE_BYTES {
-            anyhow::bail!(
-                "CBZ entry {:?} exceeds maximum allowed page size ({} bytes)",
-                entry_name,
-                MAX_PAGE_BYTES
-            );
-        }
-
-        Ok(data)
     }
+}
+
+fn find_entry_compression(
+    archive: &mut zip::ZipArchive<ArchiveSource>,
+    entry_name: &str,
+) -> Option<zip::CompressionMethod> {
+    for i in 0..archive.len() {
+        if let Ok(raw) = archive.by_index_raw(i) {
+            if raw.name() == entry_name {
+                return Some(raw.compression());
+            }
+        }
+    }
+    None
 }
 
 impl BookContainer for CbzContainer {
@@ -194,7 +276,6 @@ pub fn is_valid_image_file(name: &str) -> bool {
         || ext.eq_ignore_ascii_case("webp")
         || ext.eq_ignore_ascii_case("gif")
         || ext.eq_ignore_ascii_case("bmp")
-        || ext.eq_ignore_ascii_case("avif")
 }
 
 /// Extract image dimensions efficiently without full pixel buffer decompression when possible.
@@ -376,8 +457,10 @@ mod tests {
         assert!(is_valid_image_file("ch1/003.PNG"));
         assert!(is_valid_image_file("ch1/004.gif"));
         assert!(is_valid_image_file("ch1/005.BMP"));
-        assert!(is_valid_image_file("ch1/006.avif"));
-        assert!(is_valid_image_file("ch1/007.AVIF"));
+
+        // AVIF is unsupported and must be excluded
+        assert!(!is_valid_image_file("ch1/006.avif"));
+        assert!(!is_valid_image_file("ch1/007.AVIF"));
 
         // Directories & trailing separators
         assert!(!is_valid_image_file("Chapter 01/"));
@@ -443,6 +526,35 @@ mod tests {
         assert_eq!(container.page_count(), 2);
         assert_eq!(container.page_entries[0], "Series Name/Chapter 1/2.png");
         assert_eq!(container.page_entries[1], "Series Name/Chapter 1/10.PNG");
+        Ok(())
+    }
+
+    #[test]
+    fn test_cbz_extra_compression_codecs_bzip2_and_zstd() -> Result<()> {
+        let img = image::RgbaImage::new(32, 48);
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_buf);
+            let bzip2_opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Bzip2);
+            zip.start_file("01_bzip2.png", bzip2_opts)?;
+            zip.write_all(&png_bytes)?;
+
+            let zstd_opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Zstd);
+            zip.start_file("02_zstd.png", zstd_opts)?;
+            zip.write_all(&png_bytes)?;
+
+            zip.finish()?;
+        }
+
+        let container = CbzContainer::from_bytes(zip_buf.into_inner())?;
+        assert_eq!(container.page_count(), 2);
+        assert_eq!(container.load_page_bytes(0)?, png_bytes);
+        assert_eq!(container.load_page_bytes(1)?, png_bytes);
         Ok(())
     }
 }

@@ -13,8 +13,11 @@ use anyhow::Result;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use super::SourceProvider;
-use crate::types::{ChapterItem, MangaDetail, MangaItem};
+use super::{MangaSource, PRIMARY_SOURCE_ID};
+use crate::types::{
+    CatalogFilter, CatalogSort, ChapterItem, DiscoverySectionKind, MangaDetail, MangaItem,
+    OriginLangFilter, PageSource, SourceCapabilities, SourceKind,
+};
 
 const DEFAULT_API_BASE: &str = "https://api.mangadex.org";
 const DEFAULT_UPLOADS_BASE: &str = "https://uploads.mangadex.org";
@@ -145,6 +148,116 @@ fn format_retry_after_suffix(raw: Option<&str>) -> String {
         Some(val) => format!(" [retry-after={val}]"),
         None => String::new(),
     }
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as `YYYY-MM-DDTHH:MM:SS` (UTC),
+/// without a trailing `Z` or timezone offset, matching MangaDex v5 query parameter requirements.
+fn format_unix_secs_utc(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (exact for all proleptic Gregorian dates)
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}")
+}
+
+/// Returns a UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SS` (no `Z` or timezone suffix,
+/// per MangaDex v5 API spec) representing `days_ago` days prior to the current UTC time.
+pub fn format_mangadex_since_days_ago(days_ago: u64) -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let target_secs = now_secs.saturating_sub(days_ago.saturating_mul(86_400));
+    format_unix_secs_utc(target_secs)
+}
+
+/// Builds query parameters for `/manga` catalog and discovery requests from a `CatalogFilter`.
+pub fn build_catalog_query_params(
+    filter: &CatalogFilter,
+    limit: usize,
+    offset: usize,
+    now_days_since_90: &str,
+) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("limit", limit.to_string()),
+        ("offset", offset.to_string()),
+        ("includes[]", "cover_art".to_string()),
+        ("includes[]", "author".to_string()),
+        ("includes[]", "artist".to_string()),
+        ("contentRating[]", "safe".to_string()),
+        ("contentRating[]", "suggestive".to_string()),
+    ];
+
+    if let Some(ref query) = filter.query {
+        let trimmed = query.trim();
+        if !trimmed.is_empty() {
+            params.push(("title", trimmed.to_string()));
+        }
+    }
+
+    if let Some(lang_code) = filter.origin_lang.lang_code() {
+        params.push(("originalLanguage[]", lang_code.to_string()));
+    }
+
+    match filter.sort {
+        CatalogSort::Popular => {
+            params.push(("order[followedCount]", "desc".to_string()));
+        }
+        CatalogSort::Latest => {
+            params.push(("order[latestUploadedChapter]", "desc".to_string()));
+        }
+        CatalogSort::TopRated => {
+            params.push(("order[rating]", "desc".to_string()));
+        }
+        CatalogSort::NewFollows => {
+            params.push(("order[followedCount]", "desc".to_string()));
+            params.push(("createdAtSince", now_days_since_90.to_string()));
+        }
+    }
+
+    params
+}
+
+/// Builds query parameters for `/manga` latest-updates feeds (`hot == true` uses `updatedAtSince`
+/// with `order[followedCount]=desc`; `hot == false` uses `order[latestUploadedChapter]=desc`).
+pub fn build_latest_updates_query_params(
+    hot: bool,
+    limit: usize,
+    offset: usize,
+    updated_at_since_14d: &str,
+) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("limit", limit.to_string()),
+        ("offset", offset.to_string()),
+        ("includes[]", "cover_art".to_string()),
+        ("includes[]", "author".to_string()),
+        ("includes[]", "artist".to_string()),
+        ("contentRating[]", "safe".to_string()),
+        ("contentRating[]", "suggestive".to_string()),
+    ];
+
+    if hot {
+        params.push(("order[followedCount]", "desc".to_string()));
+        params.push(("updatedAtSince", updated_at_since_14d.to_string()));
+    } else {
+        params.push(("order[latestUploadedChapter]", "desc".to_string()));
+    }
+
+    params
 }
 
 /// Provider implementation for MangaDex (https://mangadex.org)
@@ -409,6 +522,120 @@ impl MangaDexProvider {
 
         Ok(parse_manga_data(data, &self.cover_base_url))
     }
+
+    /// Shared helper to execute a `/manga` list query and return `(items, total)`.
+    async fn fetch_manga_list(
+        &self,
+        params: &[(&str, String)],
+        action: &str,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let url = format!("{}/manga", self.base_url);
+        let query_refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+        let parsed: MangaListResponse = self.get_json(&url, &query_refs, action).await?;
+
+        let items: Vec<MangaItem> = parsed
+            .data
+            .into_iter()
+            .map(|d| parse_manga_data(d, &self.cover_base_url))
+            .collect();
+        let total = parsed.total.unwrap_or(items.len());
+
+        Ok((items, total))
+    }
+
+    /// Fetches newly created manga (within the last 90 days) ordered by follower count descending.
+    pub async fn fetch_most_follows_new(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let filter = CatalogFilter {
+            sort: CatalogSort::NewFollows,
+            origin_lang: OriginLangFilter::All,
+            query: None,
+        };
+        let since_90 = format_mangadex_since_days_ago(90);
+        let params = build_catalog_query_params(&filter, limit, offset, &since_90);
+        self.fetch_manga_list(&params, "most follows new").await
+    }
+
+    /// Fetches the most popular manga overall ordered by follower count descending.
+    pub async fn fetch_most_popular(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let filter = CatalogFilter {
+            sort: CatalogSort::Popular,
+            origin_lang: OriginLangFilter::All,
+            query: None,
+        };
+        let params = build_catalog_query_params(&filter, limit, offset, "");
+        self.fetch_manga_list(&params, "most popular").await
+    }
+
+    /// Fetches latest chapter updates.
+    /// When `hot == true`, prioritizes popular series updated within the last 14 days
+    /// (`order[followedCount]=desc` + `updatedAtSince`).
+    /// When `hot == false`, orders by `order[latestUploadedChapter]=desc`.
+    pub async fn fetch_latest_updates(
+        &self,
+        hot: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let since_14 = format_mangadex_since_days_ago(14);
+        let params = build_latest_updates_query_params(hot, limit, offset, &since_14);
+        let action = if hot {
+            "latest updates (hot)"
+        } else {
+            "latest updates (new)"
+        };
+        self.fetch_manga_list(&params, action).await
+    }
+
+    /// Fetches top-rated manga ordered by MangaDex Bayesian rating descending.
+    pub async fn fetch_top_rated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let filter = CatalogFilter {
+            sort: CatalogSort::TopRated,
+            origin_lang: OriginLangFilter::All,
+            query: None,
+        };
+        let params = build_catalog_query_params(&filter, limit, offset, "");
+        self.fetch_manga_list(&params, "top rated").await
+    }
+
+    /// Fetches popular Korean manhwa (`originalLanguage[]=ko`, `order[followedCount]=desc`).
+    pub async fn fetch_manhwa_spotlight(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let filter = CatalogFilter {
+            sort: CatalogSort::Popular,
+            origin_lang: OriginLangFilter::Manhwa,
+            query: None,
+        };
+        let params = build_catalog_query_params(&filter, limit, offset, "");
+        self.fetch_manga_list(&params, "manhwa spotlight").await
+    }
+
+    /// Fetches a paginated catalog slice combining title search, sort order, and original language filter.
+    pub async fn fetch_catalog(
+        &self,
+        filter: &CatalogFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        let since_90 = format_mangadex_since_days_ago(90);
+        let params = build_catalog_query_params(filter, limit, offset, &since_90);
+        self.fetch_manga_list(&params, "catalog").await
+    }
 }
 
 impl Default for MangaDexProvider {
@@ -418,12 +645,102 @@ impl Default for MangaDexProvider {
 }
 
 #[async_trait::async_trait]
-impl SourceProvider for MangaDexProvider {
-    fn name(&self) -> &'static str {
-        "mangadex"
+impl MangaSource for MangaDexProvider {
+    fn id(&self) -> &str {
+        PRIMARY_SOURCE_ID
     }
 
-    async fn get_popular(&self, page: u32) -> Result<Vec<MangaItem>> {
+    fn name(&self) -> &str {
+        "MangaDex"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::MangaDex
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::full()
+    }
+
+    async fn test_connection(&self) -> Result<String> {
+        let url = format!("{}/ping", self.base_url);
+        self.rate_limit().await;
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("MangaDex connection test failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "MangaDex ping returned HTTP {}: {}",
+                status.as_u16(),
+                truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS)
+            );
+        }
+        Ok("MangaDex API reachable".to_string())
+    }
+
+    async fn fetch_catalog(
+        &self,
+        filter: &CatalogFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MangaItem>, usize)> {
+        MangaDexProvider::fetch_catalog(self, filter, limit, offset).await
+    }
+
+    async fn fetch_discovery(
+        &self,
+        section: DiscoverySectionKind,
+        limit: usize,
+    ) -> Result<Vec<MangaItem>> {
+        let (items, _) = match section {
+            DiscoverySectionKind::ContinueReading => return Ok(Vec::new()),
+            DiscoverySectionKind::MostFollowsNew => self.fetch_most_follows_new(limit, 0).await?,
+            DiscoverySectionKind::MostPopular => self.fetch_most_popular(limit, 0).await?,
+            DiscoverySectionKind::LatestUpdatesHot => {
+                self.fetch_latest_updates(true, limit, 0).await?
+            }
+            DiscoverySectionKind::LatestUpdatesNew => {
+                self.fetch_latest_updates(false, limit, 0).await?
+            }
+            DiscoverySectionKind::TopRated => self.fetch_top_rated(limit, 0).await?,
+            DiscoverySectionKind::ManhwaSpotlight => self.fetch_manhwa_spotlight(limit, 0).await?,
+        };
+        Ok(items)
+    }
+
+    async fn get_manga_details(&self, manga_id: &str) -> Result<MangaDetail> {
+        let item = self.fetch_single_manga(manga_id).await?;
+        let chapters = self.get_chapters(manga_id, None).await?;
+
+        Ok(MangaDetail { item, chapters })
+    }
+
+    async fn fetch_chapters(
+        &self,
+        manga_id: &str,
+        preferred_lang: &str,
+    ) -> Result<Vec<ChapterItem>> {
+        let lang_opt = if preferred_lang.trim().is_empty() {
+            None
+        } else {
+            Some(preferred_lang)
+        };
+        self.get_chapters(manga_id, lang_opt).await
+    }
+
+    async fn fetch_page_urls(&self, chapter_id: &str) -> Result<Vec<PageSource>> {
+        let urls = self.get_page_urls(chapter_id).await?;
+        Ok(urls.into_iter().map(PageSource::simple).collect())
+    }
+}
+
+impl MangaDexProvider {
+    pub async fn get_popular(&self, page: u32) -> Result<Vec<MangaItem>> {
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
@@ -450,7 +767,7 @@ impl SourceProvider for MangaDexProvider {
         Ok(items)
     }
 
-    async fn get_latest(&self, page: u32) -> Result<Vec<MangaItem>> {
+    pub async fn get_latest(&self, page: u32) -> Result<Vec<MangaItem>> {
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
@@ -477,7 +794,7 @@ impl SourceProvider for MangaDexProvider {
         Ok(items)
     }
 
-    async fn search(&self, query: &str, page: u32) -> Result<Vec<MangaItem>> {
+    pub async fn search(&self, query: &str, page: u32) -> Result<Vec<MangaItem>> {
         let offset = if page <= 1 { 0 } else { (page - 1) * 24 };
         let offset_str = offset.to_string();
 
@@ -506,14 +823,7 @@ impl SourceProvider for MangaDexProvider {
         Ok(items)
     }
 
-    async fn get_manga_details(&self, manga_id: &str) -> Result<MangaDetail> {
-        let item = self.fetch_single_manga(manga_id).await?;
-        let chapters = self.get_chapters(manga_id, None).await?;
-
-        Ok(MangaDetail { item, chapters })
-    }
-
-    async fn get_chapters(&self, manga_id: &str, lang: Option<&str>) -> Result<Vec<ChapterItem>> {
+    pub async fn get_chapters(&self, manga_id: &str, lang: Option<&str>) -> Result<Vec<ChapterItem>> {
         let normalized_lang = match lang {
             Some(explicit) => normalize_language_code(explicit),
             None => normalize_language_code(&self.preferred_language()),
@@ -572,7 +882,7 @@ impl SourceProvider for MangaDexProvider {
         Ok(chapters)
     }
 
-    async fn get_page_urls(&self, chapter_id: &str) -> Result<Vec<String>> {
+    pub async fn get_page_urls(&self, chapter_id: &str) -> Result<Vec<String>> {
         let url = format!("{}/at-home/server/{}", self.base_url, chapter_id);
 
         let parsed: AtHomeResponse = self
@@ -636,6 +946,8 @@ where
 struct MangaListResponse {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     data: Vec<MangaData>,
+    #[serde(default)]
+    total: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -658,6 +970,7 @@ pub(crate) struct MangaData {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[allow(dead_code)]
 pub(crate) struct MangaAttributes {
     #[serde(default, deserialize_with = "deserialize_null_string_map")]
     pub title: HashMap<String, String>,
@@ -669,6 +982,10 @@ pub(crate) struct MangaAttributes {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<TagData>,
+    #[serde(default, rename = "lastChapter")]
+    pub last_chapter: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: Option<String>,
     #[serde(default, rename = "latestUploadedChapter")]
     pub latest_uploaded_chapter: Option<String>,
 }
@@ -840,6 +1157,18 @@ pub(crate) fn parse_manga_data(data: MangaData, cover_base_url: &str) -> MangaIt
         _ => String::new(),
     };
 
+    let latest_chapter = data
+        .attributes
+        .last_chapter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let updated_at = data
+        .attributes
+        .updated_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     MangaItem {
         id: manga_id,
         source: "mangadex".to_string(),
@@ -849,7 +1178,8 @@ pub(crate) fn parse_manga_data(data: MangaData, cover_base_url: &str) -> MangaIt
         description,
         status,
         tags,
-        latest_chapter: data.attributes.latest_uploaded_chapter,
+        latest_chapter,
+        updated_at,
         in_library: false,
     }
 }
@@ -897,6 +1227,7 @@ pub(crate) fn parse_chapter_data(data: ChapterData, manga_id: &str) -> ChapterIt
     ChapterItem {
         id: data.id,
         manga_id: manga_id.to_string(),
+        source_id: PRIMARY_SOURCE_ID.to_string(),
         chapter_number,
         title,
         language,
@@ -970,6 +1301,8 @@ pub(crate) mod tests {
                             }
                         }
                     ],
+                    "lastChapter": "127",
+                    "updatedAt": "2024-05-10T14:30:00+00:00",
                     "latestUploadedChapter": "chapter-uuid-999"
                 },
                 "relationships": [
@@ -1083,6 +1416,7 @@ pub(crate) mod tests {
             .expect("Should deserialize sample manga list");
 
         assert_eq!(parsed.data.len(), 2);
+        assert_eq!(parsed.total, Some(2));
 
         let items: Vec<MangaItem> = parsed
             .data
@@ -1105,7 +1439,8 @@ pub(crate) mod tests {
             "The adventure is over, but life goes on for an elf mage."
         );
         assert_eq!(item1.tags, vec!["Action", "Fantasy"]);
-        assert_eq!(item1.latest_chapter, Some("chapter-uuid-999".to_string()));
+        assert_eq!(item1.latest_chapter, Some("127".to_string()));
+        assert_eq!(item1.updated_at, Some("2024-05-10T14:30:00+00:00".to_string()));
         assert!(!item1.in_library);
 
         // Item 2 (tests alt_titles fallback and missing cover)
@@ -1116,6 +1451,8 @@ pub(crate) mod tests {
         assert_eq!(item2.cover_url, "");
         assert_eq!(item2.description, "");
         assert!(item2.tags.is_empty());
+        assert_eq!(item2.latest_chapter, None);
+        assert_eq!(item2.updated_at, None);
     }
 
     #[test]
@@ -1355,5 +1692,141 @@ pub(crate) mod tests {
         headers.insert("x-ratelimit-retry-after", "120".parse().unwrap());
         let (dur_capped, _) = parse_retry_after(&headers);
         assert_eq!(dur_capped, Some(Duration::from_secs(MAX_RETRY_AFTER_SECS)));
+    }
+
+    #[test]
+    fn test_format_mangadex_since_days_ago_format() {
+        // Known epoch timestamps
+        assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00");
+        assert_eq!(format_unix_secs_utc(1_709_210_096), "2024-02-29T12:34:56");
+
+        // Current-time relative formatter must strictly match YYYY-MM-DDTHH:MM:SS (no 'Z' or offset)
+        for days in [0_u64, 14, 90] {
+            let formatted = format_mangadex_since_days_ago(days);
+            assert_eq!(
+                formatted.len(),
+                19,
+                "Expected YYYY-MM-DDTHH:MM:SS (19 chars), got '{formatted}'"
+            );
+            assert!(!formatted.ends_with('Z'));
+            let bytes = formatted.as_bytes();
+            assert_eq!(bytes[4], b'-');
+            assert_eq!(bytes[7], b'-');
+            assert_eq!(bytes[10], b'T');
+            assert_eq!(bytes[13], b':');
+            assert_eq!(bytes[16], b':');
+            for (idx, b) in bytes.iter().enumerate() {
+                if !matches!(idx, 4 | 7 | 10 | 13 | 16) {
+                    assert!(
+                        b.is_ascii_digit(),
+                        "Expected ASCII digit at index {idx} in '{formatted}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_catalog_query_most_follows_new() {
+        let filter = CatalogFilter {
+            sort: CatalogSort::NewFollows,
+            origin_lang: OriginLangFilter::All,
+            query: None,
+        };
+        let params = build_catalog_query_params(&filter, 12, 0, "2025-01-01T00:00:00");
+
+        assert!(params.contains(&("limit", "12".to_string())));
+        assert!(params.contains(&("offset", "0".to_string())));
+        assert!(params.contains(&("order[followedCount]", "desc".to_string())));
+        assert!(params.contains(&("createdAtSince", "2025-01-01T00:00:00".to_string())));
+        assert!(!params.iter().any(|(k, _)| *k == "originalLanguage[]"));
+        assert!(!params.iter().any(|(k, _)| *k == "title"));
+    }
+
+    #[test]
+    fn test_build_latest_updates_hot_vs_new() {
+        let hot_params = build_latest_updates_query_params(true, 16, 32, "2025-03-15T12:00:00");
+        assert!(hot_params.contains(&("limit", "16".to_string())));
+        assert!(hot_params.contains(&("offset", "32".to_string())));
+        assert!(hot_params.contains(&("order[followedCount]", "desc".to_string())));
+        assert!(hot_params.contains(&("updatedAtSince", "2025-03-15T12:00:00".to_string())));
+        assert!(!hot_params.iter().any(|(k, _)| *k == "order[latestUploadedChapter]"));
+
+        let new_params = build_latest_updates_query_params(false, 24, 48, "2025-03-15T12:00:00");
+        assert!(new_params.contains(&("limit", "24".to_string())));
+        assert!(new_params.contains(&("offset", "48".to_string())));
+        assert!(new_params.contains(&("order[latestUploadedChapter]", "desc".to_string())));
+        assert!(!new_params.iter().any(|(k, _)| *k == "updatedAtSince"));
+        assert!(!new_params.iter().any(|(k, _)| *k == "order[followedCount]"));
+    }
+
+    #[test]
+    fn test_build_catalog_query_manhwa_spotlight_and_pagination() {
+        let manhwa_filter = CatalogFilter {
+            sort: CatalogSort::Popular,
+            origin_lang: OriginLangFilter::Manhwa,
+            query: None,
+        };
+        let params = build_catalog_query_params(&manhwa_filter, 24, 48, "");
+        assert!(params.contains(&("originalLanguage[]", "ko".to_string())));
+        assert!(params.contains(&("order[followedCount]", "desc".to_string())));
+        assert!(params.contains(&("limit", "24".to_string())));
+        assert!(params.contains(&("offset", "48".to_string())));
+
+        let search_filter = CatalogFilter {
+            sort: CatalogSort::TopRated,
+            origin_lang: OriginLangFilter::Manga,
+            query: Some("  Frieren  ".to_string()),
+        };
+        let search_params = build_catalog_query_params(&search_filter, 20, 40, "");
+        assert!(search_params.contains(&("title", "Frieren".to_string())));
+        assert!(search_params.contains(&("originalLanguage[]", "ja".to_string())));
+        assert!(search_params.contains(&("order[rating]", "desc".to_string())));
+        assert!(search_params.contains(&("limit", "20".to_string())));
+        assert!(search_params.contains(&("offset", "40".to_string())));
+    }
+
+    #[test]
+    fn test_parse_manga_last_chapter_prefers_number_over_uuid() {
+        let json = r#"{
+            "data": [
+                {
+                    "id": "uuid-only-manga",
+                    "attributes": {
+                        "title": { "en": "No Last Chapter" },
+                        "lastChapter": "",
+                        "latestUploadedChapter": "e1f2a3b4-uuid-should-not-leak",
+                        "updatedAt": null
+                    }
+                },
+                {
+                    "id": "numbered-manga",
+                    "attributes": {
+                        "title": { "en": "Numbered Manga" },
+                        "lastChapter": "  42.5 ",
+                        "latestUploadedChapter": "c5d6e7f8-uuid-ignored",
+                        "updatedAt": "2025-02-01T08:15:00+00:00"
+                    }
+                }
+            ],
+            "total": 150
+        }"#;
+
+        let parsed: MangaListResponse =
+            serde_json::from_str(json).expect("Should parse manga list response");
+        assert_eq!(parsed.total, Some(150));
+        let items: Vec<MangaItem> = parsed
+            .data
+            .into_iter()
+            .map(|d| parse_manga_data(d, "https://uploads.mangadex.org/covers"))
+            .collect();
+
+        assert_eq!(items[0].latest_chapter, None);
+        assert_eq!(items[0].updated_at, None);
+        assert_eq!(items[1].latest_chapter.as_deref(), Some("42.5"));
+        assert_eq!(
+            items[1].updated_at.as_deref(),
+            Some("2025-02-01T08:15:00+00:00")
+        );
     }
 }

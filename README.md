@@ -21,14 +21,15 @@ Written in Rust with Iced. No WebView.
 </div>
 
 > [!NOTE]
-> Solstice v0.3.0 — pure-Rust desktop reader with local CBZ/EPUB support, MangaDex streaming, persistent download queue, and progress-safe library indexing.
+> Solstice v0.4.0 — pure-Rust desktop reader with multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/EPUB support, Long-Strip mode, persistent download queue, and progress-safe library indexing.
 
 ## ✨ Features
 
-### 🌐 Online
+### 🌐 Online & Multi-Source
 
-- Browse popular and latest titles, or search [MangaDex](https://mangadex.org)
-- Read chapters without saving the pages to disk
+- Browse discovery shelves (Continue Reading, Most Follows, Most Popular, Latest Updates, Manhwa Spotlight, Top Rated) or search [MangaDex](https://mangadex.org)
+- Add, test, enable/disable, and switch between custom sources (**Suwayomi-Server**, **OPDS 1.2 / 2.0**, and **JSON Manifests**) in **Settings**, with MangaDex pinned as the primary source
+- Read chapters without saving pages to disk
 - Download one or many chapters as `.cbz`
 - Pause, resume, and cancel downloads
 
@@ -40,10 +41,10 @@ Written in Rust with Iced. No WebView.
 
 ### 📖 Reader
 
-- Single page, double page, and auto-spread layouts
+- Single page, double page, auto-spread, and **Long-Strip / Webtoon** layouts
 - Right-to-left and left-to-right reading
-- Fit page, fit width, fit height, and 100% zoom
-- Page scrubber, chapter navigation, and fullscreen
+- Fit page, fit width, fit height, 100% zoom, and auto-margin crop
+- On-screen page controls, edge click zones, inline retry on failed pages, chapter navigation, and fullscreen
 
 ### 📁 Formats
 
@@ -109,7 +110,7 @@ Manga/
 | Previous page | <kbd>←</kbd> <kbd>↑</kbd> <kbd>Page Up</kbd> <kbd>Shift</kbd>+<kbd>Space</kbd> <kbd>Backspace</kbd> <kbd>A</kbd> <kbd>W</kbd> <kbd>K</kbd> |
 | Next chapter | <kbd>End</kbd> <kbd>N</kbd> <kbd>]</kbd> |
 | Previous chapter | <kbd>Home</kbd> <kbd>P</kbd> <kbd>[</kbd> |
-| Single / double page | <kbd>1</kbd> / <kbd>2</kbd> |
+| Single / double / long-strip | <kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> |
 | Switch reading direction | <kbd>R</kbd> |
 | Show or hide controls | <kbd>O</kbd> <kbd>H</kbd>, or click the page |
 | Fullscreen | <kbd>F11</kbd> <kbd>F</kbd> |
@@ -132,7 +133,7 @@ cargo test
 src/
 ├── main.rs       # App state, message routing, shortcuts
 ├── ui/           # Iced views and components
-├── sources/      # SourceProvider trait and MangaDex client
+├── sources/      # MangaSource trait, registry, MangaDex, Suwayomi, OPDS, JSON manifest
 ├── formats/      # Local archive and remote chapter readers
 ├── pipeline/     # Page loading and caching
 ├── downloader/   # Download queue and CBZ packaging

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 use crate::db::Database;
-use crate::sources::SourceProvider;
+use crate::sources::{apply_headers, MangaSource, SourceRegistry};
 use crate::types::{BookFormat, BookMetadata, ChapterItem, DownloadStatus, DownloadTask};
 
 /// Default concurrency limit for downloading page images within an active chapter.
@@ -82,8 +82,10 @@ struct DownloaderInner {
     db: Database,
     download_dir: Mutex<PathBuf>,
     tasks: Mutex<Vec<DownloadTask>>,
-    providers: Mutex<HashMap<String, Arc<dyn SourceProvider>>>,
+    providers: Mutex<HashMap<String, Arc<dyn MangaSource>>>,
+    source_registry: Mutex<Option<Arc<std::sync::RwLock<SourceRegistry>>>>,
     notify: Notify,
+    interrupt_notify: Notify,
     client: reqwest::Client,
     max_concurrent_pages: AtomicUsize,
 }
@@ -110,7 +112,9 @@ impl Downloader {
             download_dir: Mutex::new(download_dir),
             tasks: Mutex::new(initial_tasks),
             providers: Mutex::new(HashMap::new()),
+            source_registry: Mutex::new(None),
             notify: Notify::new(),
+            interrupt_notify: Notify::new(),
             client,
             max_concurrent_pages: AtomicUsize::new(DEFAULT_CONCURRENT_PAGE_DOWNLOADS),
         });
@@ -126,6 +130,13 @@ impl Downloader {
         downloader
     }
 
+    /// Attaches the shared `SourceRegistry` so paused/persisted tasks can resume across custom sources.
+    pub fn set_source_registry(&self, registry: Arc<std::sync::RwLock<SourceRegistry>>) {
+        if let Ok(mut guard) = self.inner.source_registry.lock() {
+            *guard = Some(registry);
+        }
+    }
+
     /// Enqueues a chapter for download.
     /// If the task is already pending or downloading, this is a no-op.
     /// If the task was previously paused or failed, its state is reset to `Pending`.
@@ -134,7 +145,7 @@ impl Downloader {
         manga_id: &str,
         manga_title: &str,
         chapter: &ChapterItem,
-        provider: Arc<dyn SourceProvider>,
+        provider: Arc<dyn MangaSource>,
     ) -> anyhow::Result<()> {
         let mut tasks = self
             .inner
@@ -151,6 +162,9 @@ impl Downloader {
             let task_to_persist = match existing.status {
                 DownloadStatus::Failed(_) | DownloadStatus::Paused => {
                     existing.status = DownloadStatus::Pending;
+                    if !chapter.source_id.trim().is_empty() {
+                        existing.source_id = chapter.source_id.clone();
+                    }
                     providers.insert(chapter.id.clone(), provider);
                     Some(existing.clone())
                 }
@@ -171,6 +185,12 @@ impl Downloader {
             return Ok(());
         }
 
+        let source_id = if chapter.source_id.trim().is_empty() {
+            provider.id().to_string()
+        } else {
+            chapter.source_id.clone()
+        };
+
         let task = DownloadTask {
             id: chapter.id.clone(),
             manga_id: manga_id.to_string(),
@@ -180,6 +200,7 @@ impl Downloader {
             total_pages: 0,
             downloaded_pages: 0,
             status: DownloadStatus::Pending,
+            source_id,
         };
 
         tasks.push(task.clone());
@@ -212,6 +233,7 @@ impl Downloader {
 
         if let Some(task) = updated {
             let _ = self.inner.db.upsert_download_task(&task);
+            self.inner.interrupt_notify.notify_waiters();
         }
     }
 
@@ -234,12 +256,12 @@ impl Downloader {
         };
 
         if let Some(task) = resumed_task {
+            let resolved = resolve_source_for_task(&self.inner, &task);
             if let Ok(mut providers) = self.inner.providers.lock() {
                 if !providers.contains_key(&task.chapter_id) {
-                    providers.entry(task.id.clone()).or_insert_with(|| {
-                        Arc::new(crate::sources::mangadex::MangaDexProvider::new())
-                            as Arc<dyn SourceProvider>
-                    });
+                    if let Ok(src) = resolved {
+                        providers.entry(task.id.clone()).or_insert(src);
+                    }
                 }
             }
             let _ = self.inner.db.upsert_download_task(&task);
@@ -247,15 +269,29 @@ impl Downloader {
         }
     }
 
-    /// Cancels and removes a download task from the queue.
+    /// Cancels and removes a download task from the queue and deletes any staged page files.
     pub fn cancel(&self, task_id: &str) {
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
+        let removed_task = if let Ok(mut tasks) = self.inner.tasks.lock() {
+            let found = tasks.iter().find(|t| t.id == task_id).cloned();
             tasks.retain(|t| t.id != task_id);
-        }
+            found
+        } else {
+            None
+        };
         if let Ok(mut providers) = self.inner.providers.lock() {
             providers.remove(task_id);
         }
         let _ = self.inner.db.remove_download_task(task_id);
+        self.inner.interrupt_notify.notify_waiters();
+
+        if let Some(task) = removed_task {
+            let download_dir = self.download_dir();
+            let staging_dir =
+                staging_dir_for_task(&download_dir, &task.manga_title, &task.chapter_id);
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+        }
     }
 
     /// Removes all completed download tasks from the queue and database.
@@ -331,19 +367,61 @@ impl Downloader {
     }
 }
 
+fn resolve_source_for_task(
+    inner: &DownloaderInner,
+    task: &DownloadTask,
+) -> anyhow::Result<Arc<dyn MangaSource>> {
+    if let Ok(providers) = inner.providers.lock() {
+        if let Some(p) = providers
+            .get(&task.id)
+            .or_else(|| providers.get(&task.chapter_id))
+        {
+            return Ok(p.clone());
+        }
+    }
+
+    let source_id = if task.source_id.trim().is_empty() {
+        crate::sources::PRIMARY_SOURCE_ID
+    } else {
+        task.source_id.trim()
+    };
+
+    if let Ok(reg_guard) = inner.source_registry.lock() {
+        if let Some(reg_arc) = reg_guard.as_ref() {
+            if let Ok(reg) = reg_arc.read() {
+                return reg.resolve_or_err(source_id);
+            }
+        }
+    }
+
+    if source_id == crate::sources::PRIMARY_SOURCE_ID {
+        Ok(Arc::new(crate::sources::mangadex::MangaDexProvider::new()))
+    } else {
+        Err(anyhow::anyhow!(
+            "Source '{source_id}' is not registered or disabled"
+        ))
+    }
+}
+
 /// Asynchronous background worker loop processing queued download tasks.
 async fn worker_loop(inner: Arc<DownloaderInner>) {
     loop {
-        // Pick the next Pending task
+        // Pick the next Pending task and atomically transition it to Downloading
+        // while preserving any previously downloaded page progress.
         let next_task = {
-            let tasks = match inner.tasks.lock() {
+            let mut tasks = match inner.tasks.lock() {
                 Ok(guard) => guard,
                 Err(_) => break, // poisoned mutex, terminate loop
             };
-            tasks
-                .iter()
-                .find(|t| t.status == DownloadStatus::Pending)
-                .cloned()
+            if let Some(task) = tasks.iter_mut().find(|t| t.status == DownloadStatus::Pending) {
+                task.status = DownloadStatus::Downloading {
+                    current_page: task.downloaded_pages,
+                    total_pages: task.total_pages,
+                };
+                Some(task.clone())
+            } else {
+                None
+            }
         };
 
         let Some(mut task) = next_task else {
@@ -354,29 +432,15 @@ async fn worker_loop(inner: Arc<DownloaderInner>) {
             continue;
         };
 
-        let provider = {
-            let providers = match inner.providers.lock() {
-                Ok(guard) => guard,
-                Err(_) => break,
-            };
-            providers
-                .get(&task.id)
-                .or_else(|| providers.get(&task.chapter_id))
-                .cloned()
-        }
-        .unwrap_or_else(|| {
-            Arc::new(crate::sources::mangadex::MangaDexProvider::new()) as Arc<dyn SourceProvider>
-        });
+        let _ = inner.db.upsert_download_task(&task);
 
-        // Transition to Downloading { current_page: 0, total_pages: 0 }
-        set_task_status(
-            &inner,
-            &task.id,
-            DownloadStatus::Downloading {
-                current_page: 0,
-                total_pages: 0,
-            },
-        );
+        let provider = match resolve_source_for_task(&inner, &task) {
+            Ok(p) => p,
+            Err(err) => {
+                set_task_status(&inner, &task.id, DownloadStatus::Failed(err.to_string()));
+                continue;
+            }
+        };
 
         match process_task(&inner, &mut task, provider).await {
             Ok(()) => {
@@ -407,41 +471,69 @@ async fn worker_loop(inner: Arc<DownloaderInner>) {
 async fn process_task(
     inner: &Arc<DownloaderInner>,
     task: &mut DownloadTask,
-    provider: Arc<dyn SourceProvider>,
+    provider: Arc<dyn MangaSource>,
 ) -> anyhow::Result<()> {
     // 1. Fetch page URLs from source provider
-    let urls = provider
-        .get_page_urls(&task.chapter_id)
+    let pages_meta = provider
+        .fetch_page_urls(&task.chapter_id)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to retrieve page URLs: {e}"))?;
 
-    if urls.is_empty() {
+    if pages_meta.is_empty() {
         return Err(anyhow::anyhow!(
             "Chapter '{}' has 0 hosted pages (likely externally hosted on an official publisher site)",
             task.chapter_id
         ));
     }
 
-    let total_pages = urls.len();
+    let total_pages = pages_meta.len();
     task.total_pages = total_pages;
 
     if is_task_interrupted(inner, &task.id)? {
         return Ok(());
     }
 
-    set_task_progress(inner, &task.id, 0, total_pages);
+    // Prepare per-chapter staging directory on disk and scan for already-downloaded pages
+    let canonical_title = canonical_series_title(&task.manga_title);
+    let download_dir = inner
+        .download_dir
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or_else(|_| PathBuf::from("./downloads"));
+    let target_dir = target_dir_for_task(&download_dir, &task.manga_title);
+    let staging_dir = staging_dir_for_task(&download_dir, &task.manga_title, &task.chapter_id);
 
-    // 2. Concurrently download pages (bounded by semaphore) with retries & 404/410 URL refresh
+    std::fs::create_dir_all(&staging_dir)
+        .map_err(|e| anyhow::anyhow!("Failed to create staging directory {staging_dir:?}: {e}"))?;
+
+    let mut missing_indices = Vec::new();
+    let mut downloaded_count = 0usize;
+    for page_idx in 0..total_pages {
+        let page_path = staged_page_path(&staging_dir, page_idx);
+        let is_staged = std::fs::metadata(&page_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if is_staged {
+            downloaded_count += 1;
+        } else {
+            missing_indices.push(page_idx);
+        }
+    }
+
+    task.downloaded_pages = downloaded_count;
+    set_task_progress(inner, &task.id, downloaded_count, total_pages);
+
+    // 2. Concurrently download only missing pages (bounded by semaphore) with retries & 404/410 URL refresh
     let max_concurrent = inner
         .max_concurrent_pages
         .load(Ordering::Relaxed)
         .clamp(1, 8);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-    let shared_urls = Arc::new(tokio::sync::RwLock::new(urls));
+    let shared_urls = Arc::new(tokio::sync::RwLock::new(pages_meta));
     let refresh_epoch = Arc::new(tokio::sync::Mutex::new(0u64));
     let mut join_set = tokio::task::JoinSet::new();
 
-    for page_idx in 0..total_pages {
+    for page_idx in missing_indices {
         let sem = semaphore.clone();
         let client = inner.client.clone();
         let provider_clone = provider.clone();
@@ -455,7 +547,7 @@ async fn process_task(
 
             loop {
                 let epoch_before = *refresh_epoch.lock().await;
-                let url = {
+                let page_source = {
                     let guard = shared_urls.read().await;
                     guard.get(page_idx).cloned().ok_or_else(|| {
                         anyhow::anyhow!(
@@ -465,13 +557,17 @@ async fn process_task(
                         )
                     })?
                 };
+                let url = page_source.url.clone();
 
                 let permit = sem
                     .acquire()
                     .await
                     .map_err(|_| anyhow::anyhow!("Concurrency semaphore closed"))?;
 
-                match client.get(&url).send().await {
+                match apply_headers(client.get(&url), &page_source.headers)
+                    .send()
+                    .await
+                {
                     Ok(resp) => {
                         let status = resp.status();
                         let (retry_dur, retry_raw) = parse_retry_after(resp.headers());
@@ -509,11 +605,11 @@ async fn process_task(
                             let mut epoch_guard = refresh_epoch.lock().await;
                             if *epoch_guard == epoch_before {
                                 let fresh_urls = provider_clone
-                                    .get_page_urls(&chapter_id)
+                                    .fetch_page_urls(&chapter_id)
                                     .await
                                     .map_err(|e| {
                                         anyhow::anyhow!(
-                                            "Page {} got HTTP {status} and at-home URL refresh failed for chapter '{chapter_id}': {e}",
+                                            "Page {} got HTTP {status} and URL refresh failed for chapter '{chapter_id}': {e}",
                                             page_idx + 1
                                         )
                                     })?;
@@ -577,63 +673,96 @@ async fn process_task(
         });
     }
 
-    let mut downloaded_pages: Vec<Option<Vec<u8>>> = vec![None; total_pages];
-    let mut downloaded_count = 0;
+    while !join_set.is_empty() {
+        let mut interrupted_fut = std::pin::pin!(inner.interrupt_notify.notified());
+        let _ = interrupted_fut.as_mut().enable();
 
-    while let Some(join_result) = join_set.join_next().await {
         if is_task_interrupted(inner, &task.id)? {
             join_set.abort_all();
+            if get_task_status(inner, &task.id).is_none() && staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
             return Ok(());
         }
 
-        let (idx, page_bytes) = join_result
-            .map_err(|e| anyhow::anyhow!("Worker join error: {e}"))?
-            .map_err(|e| anyhow::anyhow!("Download failed: {e}"))?;
+        tokio::select! {
+            biased;
+            _ = &mut interrupted_fut => {
+                if is_task_interrupted(inner, &task.id)? {
+                    join_set.abort_all();
+                    if get_task_status(inner, &task.id).is_none() && staging_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                    }
+                    return Ok(());
+                }
+            }
+            maybe_res = join_set.join_next() => {
+                let Some(join_result) = maybe_res else {
+                    break;
+                };
 
-        if idx < total_pages {
-            downloaded_pages[idx] = Some(page_bytes);
-            downloaded_count += 1;
-            set_task_progress(inner, &task.id, downloaded_count, total_pages);
+                let (idx, page_bytes) = join_result
+                    .map_err(|e| anyhow::anyhow!("Worker join error: {e}"))?
+                    .map_err(|e| anyhow::anyhow!("Download failed: {e}"))?;
+
+                let status_now = get_task_status(inner, &task.id);
+                if status_now.is_none() {
+                    join_set.abort_all();
+                    if staging_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                    }
+                    return Ok(());
+                }
+
+                if idx < total_pages {
+                    write_staged_page(&staging_dir, idx, &page_bytes)?;
+                    downloaded_count += 1;
+                    task.downloaded_pages = downloaded_count;
+                    set_task_progress(inner, &task.id, downloaded_count, total_pages);
+                }
+
+                if matches!(status_now, Some(DownloadStatus::Paused)) {
+                    join_set.abort_all();
+                    return Ok(());
+                }
+            }
         }
     }
 
     if is_task_interrupted(inner, &task.id)? {
+        if get_task_status(inner, &task.id).is_none() && staging_dir.exists() {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+        }
         return Ok(());
     }
 
-    // Collect verified pages in sequential order
+    // Collect verified pages in sequential order from the staging directory
     let mut pages = Vec::with_capacity(total_pages);
-    for (idx, maybe_page) in downloaded_pages.into_iter().enumerate() {
-        match maybe_page {
-            Some(p) => pages.push(p),
-            None => return Err(anyhow::anyhow!("Missing downloaded page at index {idx}")),
+    for idx in 0..total_pages {
+        let page_path = staged_page_path(&staging_dir, idx);
+        let page_bytes = std::fs::read(&page_path).map_err(|e| {
+            anyhow::anyhow!("Missing staged page at index {idx} ({page_path:?}): {e}")
+        })?;
+        if page_bytes.is_empty() {
+            return Err(anyhow::anyhow!("Staged page at index {idx} is empty"));
         }
+        pages.push(page_bytes);
     }
 
     // 3. Create CBZ archive on disk
-    let normalized_title = crate::db::normalize_series_title(&task.manga_title);
-    let canonical_title = if normalized_title.is_empty() {
-        task.manga_title.clone()
-    } else {
-        normalized_title
-    };
-    let sanitized_title = sanitize_filename(&canonical_title);
-    let download_dir = inner
-        .download_dir
-        .lock()
-        .map(|d| d.clone())
-        .unwrap_or_else(|_| PathBuf::from("./downloads"));
-    let target_dir = download_dir.join(&sanitized_title);
-
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| anyhow::anyhow!("Failed to create directory {target_dir:?}: {e}"))?;
 
     // Download series cover to <download_dir>/<Sanitized Series Title>/cover.jpg if missing
     let series_cover_file = target_dir.join("cover.jpg");
     if !series_cover_file.is_file() {
+        let cover_headers = provider.image_headers();
         if let Ok(details) = provider.get_manga_details(&task.manga_id).await {
             if !details.item.cover_url.is_empty() {
-                if let Ok(resp) = inner.client.get(&details.item.cover_url).send().await {
+                if let Ok(resp) = apply_headers(inner.client.get(&details.item.cover_url), &cover_headers)
+                    .send()
+                    .await
+                {
                     if resp.status().is_success() {
                         if let Ok(bytes) = resp.bytes().await {
                             if !bytes.is_empty() {
@@ -676,6 +805,7 @@ async fn process_task(
         Some(&task.manga_id),
         cover_opt,
     )?;
+    let _ = inner.db.set_series_provider_id(series_id, provider.id());
 
     let ch_num = task.chapter_number.parse::<f64>().unwrap_or_else(|_| {
         task.chapter_number
@@ -716,6 +846,11 @@ async fn process_task(
                 let _ = inner.db.update_series_cover(series_id, &cover_thumb);
             }
         }
+    }
+
+    // Clean up staging directory after CBZ packaging and SQLite indexing succeed
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
     }
 
     // 5. Mark Completed
@@ -822,6 +957,57 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 // ============================================================================
+// STAGING DIRECTORY HELPERS
+// ============================================================================
+
+fn canonical_series_title(manga_title: &str) -> String {
+    let normalized_title = crate::db::normalize_series_title(manga_title);
+    if normalized_title.is_empty() {
+        manga_title.to_string()
+    } else {
+        normalized_title
+    }
+}
+
+fn target_dir_for_task(download_dir: &Path, manga_title: &str) -> PathBuf {
+    let canonical_title = canonical_series_title(manga_title);
+    let sanitized_title = sanitize_filename(&canonical_title);
+    download_dir.join(sanitized_title)
+}
+
+fn staging_dir_for_task(download_dir: &Path, manga_title: &str, chapter_id: &str) -> PathBuf {
+    let target_dir = target_dir_for_task(download_dir, manga_title);
+    let sanitized_chapter_id = sanitize_filename(chapter_id);
+    target_dir.join(format!(".staging_{sanitized_chapter_id}"))
+}
+
+fn staged_page_path(staging_dir: &Path, page_idx: usize) -> PathBuf {
+    staging_dir.join(format!("page_{page_idx:05}.bin"))
+}
+
+fn write_staged_page(staging_dir: &Path, page_idx: usize, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let final_path = staged_page_path(staging_dir, page_idx);
+    let part_path = staging_dir.join(format!("page_{page_idx:05}.bin.part"));
+    std::fs::write(&part_path, bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to write staged page {part_path:?}: {e}"))?;
+    if let Err(err) = std::fs::rename(&part_path, &final_path) {
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+            std::fs::rename(&part_path, &final_path).map_err(|e| {
+                let _ = std::fs::remove_file(&part_path);
+                anyhow::anyhow!("Failed to finalize staged page {final_path:?}: {e}")
+            })?;
+        } else {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(anyhow::anyhow!(
+                "Failed to finalize staged page {final_path:?}: {err}"
+            ));
+        }
+    }
+    Ok(final_path)
+}
+
+// ============================================================================
 // INTERNAL STATE HELPERS
 // ============================================================================
 
@@ -852,10 +1038,12 @@ fn set_task_progress(
         if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
             task.downloaded_pages = downloaded_pages;
             task.total_pages = total_pages;
-            task.status = DownloadStatus::Downloading {
-                current_page: downloaded_pages,
-                total_pages,
-            };
+            if !matches!(task.status, DownloadStatus::Paused) {
+                task.status = DownloadStatus::Downloading {
+                    current_page: downloaded_pages,
+                    total_pages,
+                };
+            }
             Some(task.clone())
         } else {
             None
@@ -865,7 +1053,11 @@ fn set_task_progress(
     };
 
     if let Some(task) = updated {
-        if downloaded_pages == 0 || downloaded_pages == total_pages || downloaded_pages.is_multiple_of(5) {
+        if downloaded_pages == 0
+            || downloaded_pages == total_pages
+            || downloaded_pages.is_multiple_of(5)
+            || matches!(task.status, DownloadStatus::Paused)
+        {
             let _ = inner.db.upsert_download_task(&task);
         }
     }
@@ -915,31 +1107,47 @@ fn is_task_interrupted(inner: &DownloaderInner, task_id: &str) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{MangaDetail, MangaItem};
+    use crate::sources::PRIMARY_SOURCE_ID;
+    use crate::types::{
+        CatalogFilter, MangaDetail, MangaItem, PageSource, SourceCapabilities, SourceKind,
+    };
     use std::io::Read;
 
-    /// Mock SourceProvider for offline testing.
+    /// Mock MangaSource for offline testing.
     struct MockSourceProvider {
         page_urls: Vec<String>,
         fail: bool,
     }
 
     #[async_trait::async_trait]
-    impl SourceProvider for MockSourceProvider {
-        fn name(&self) -> &'static str {
+    impl MangaSource for MockSourceProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+
+        fn name(&self) -> &str {
             "MockProvider"
         }
 
-        async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-            Ok(Vec::new())
+        fn kind(&self) -> SourceKind {
+            SourceKind::JsonManifest
         }
 
-        async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-            Ok(Vec::new())
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::basic_catalog()
         }
 
-        async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-            Ok(Vec::new())
+        async fn test_connection(&self) -> anyhow::Result<String> {
+            Ok("Connected".to_string())
+        }
+
+        async fn fetch_catalog(
+            &self,
+            _filter: &CatalogFilter,
+            _limit: usize,
+            _offset: usize,
+        ) -> anyhow::Result<(Vec<MangaItem>, usize)> {
+            Ok((Vec::new(), 0))
         }
 
         async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
@@ -954,25 +1162,26 @@ mod tests {
                     status: "ongoing".to_string(),
                     tags: vec![],
                     latest_chapter: None,
+                    updated_at: None,
                     in_library: false,
                 },
                 chapters: vec![],
             })
         }
 
-        async fn get_chapters(
+        async fn fetch_chapters(
             &self,
             _manga_id: &str,
-            _lang: Option<&str>,
+            _lang: &str,
         ) -> anyhow::Result<Vec<ChapterItem>> {
             Ok(Vec::new())
         }
 
-        async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
+        async fn fetch_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<PageSource>> {
             if self.fail {
                 Err(anyhow::anyhow!("Mock failure retrieving pages"))
             } else {
-                Ok(self.page_urls.clone())
+                Ok(self.page_urls.iter().cloned().map(PageSource::simple).collect())
             }
         }
     }
@@ -980,6 +1189,7 @@ mod tests {
     fn sample_chapter(id: &str, chapter_num: &str) -> ChapterItem {
         ChapterItem {
             id: id.to_string(),
+            source_id: PRIMARY_SOURCE_ID.to_string(),
             manga_id: "manga-1".to_string(),
             chapter_number: chapter_num.to_string(),
             title: format!("Chapter {chapter_num}"),
@@ -1217,6 +1427,7 @@ mod tests {
                 current_page: 4,
                 total_pages: 10,
             },
+            source_id: PRIMARY_SOURCE_ID.to_string(),
         };
         let done = DownloadTask {
             id: "ch-done".to_string(),
@@ -1227,6 +1438,7 @@ mod tests {
             total_pages: 5,
             downloaded_pages: 5,
             status: DownloadStatus::Completed,
+            source_id: PRIMARY_SOURCE_ID.to_string(),
         };
         db.upsert_download_task(&interrupted).unwrap();
         db.upsert_download_task(&done).unwrap();
@@ -1286,18 +1498,29 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl SourceProvider for Cover404Provider {
-            fn name(&self) -> &'static str {
+        impl MangaSource for Cover404Provider {
+            fn id(&self) -> &str {
+                "cover404"
+            }
+            fn name(&self) -> &str {
                 "Cover404Provider"
             }
-            async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            fn kind(&self) -> SourceKind {
+                SourceKind::JsonManifest
             }
-            async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            fn capabilities(&self) -> SourceCapabilities {
+                SourceCapabilities::basic_catalog()
             }
-            async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            async fn test_connection(&self) -> anyhow::Result<String> {
+                Ok("ok".to_string())
+            }
+            async fn fetch_catalog(
+                &self,
+                _filter: &CatalogFilter,
+                _limit: usize,
+                _offset: usize,
+            ) -> anyhow::Result<(Vec<MangaItem>, usize)> {
+                Ok((Vec::new(), 0))
             }
             async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
                 Ok(MangaDetail {
@@ -1311,20 +1534,21 @@ mod tests {
                         status: "completed".to_string(),
                         tags: vec![],
                         latest_chapter: None,
+                        updated_at: None,
                         in_library: false,
                     },
                     chapters: vec![],
                 })
             }
-            async fn get_chapters(
+            async fn fetch_chapters(
                 &self,
                 _manga_id: &str,
-                _lang: Option<&str>,
+                _lang: &str,
             ) -> anyhow::Result<Vec<ChapterItem>> {
                 Ok(Vec::new())
             }
-            async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
-                Ok(vec![self.page_url.clone()])
+            async fn fetch_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<PageSource>> {
+                Ok(vec![PageSource::simple(self.page_url.clone())])
             }
         }
 
@@ -1424,18 +1648,29 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl SourceProvider for RefreshingProvider {
-            fn name(&self) -> &'static str {
+        impl MangaSource for RefreshingProvider {
+            fn id(&self) -> &str {
+                "refreshing"
+            }
+            fn name(&self) -> &str {
                 "RefreshingProvider"
             }
-            async fn get_popular(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            fn kind(&self) -> SourceKind {
+                SourceKind::JsonManifest
             }
-            async fn get_latest(&self, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            fn capabilities(&self) -> SourceCapabilities {
+                SourceCapabilities::basic_catalog()
             }
-            async fn search(&self, _query: &str, _page: u32) -> anyhow::Result<Vec<MangaItem>> {
-                Ok(Vec::new())
+            async fn test_connection(&self) -> anyhow::Result<String> {
+                Ok("ok".to_string())
+            }
+            async fn fetch_catalog(
+                &self,
+                _filter: &CatalogFilter,
+                _limit: usize,
+                _offset: usize,
+            ) -> anyhow::Result<(Vec<MangaItem>, usize)> {
+                Ok((Vec::new(), 0))
             }
             async fn get_manga_details(&self, manga_id: &str) -> anyhow::Result<MangaDetail> {
                 Ok(MangaDetail {
@@ -1449,24 +1684,25 @@ mod tests {
                         status: "ongoing".to_string(),
                         tags: vec![],
                         latest_chapter: None,
+                        updated_at: None,
                         in_library: false,
                     },
                     chapters: vec![],
                 })
             }
-            async fn get_chapters(
+            async fn fetch_chapters(
                 &self,
                 _manga_id: &str,
-                _lang: Option<&str>,
+                _lang: &str,
             ) -> anyhow::Result<Vec<ChapterItem>> {
                 Ok(Vec::new())
             }
-            async fn get_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<String>> {
+            async fn fetch_page_urls(&self, _chapter_id: &str) -> anyhow::Result<Vec<PageSource>> {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    Ok(vec![self.expired_url.clone()])
+                    Ok(vec![PageSource::simple(self.expired_url.clone())])
                 } else {
-                    Ok(vec![self.fresh_url.clone()])
+                    Ok(vec![PageSource::simple(self.fresh_url.clone())])
                 }
             }
         }
@@ -1536,6 +1772,263 @@ mod tests {
         assert!(
             provider.calls.load(Ordering::SeqCst) >= 2,
             "Provider get_page_urls should have been called again on 404"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pause_preserves_staged_pages_and_resume_skips_them() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let page_hits = Arc::new([
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]);
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let gate_notify = Arc::new(Notify::new());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener failed");
+        let local_addr = listener.local_addr().expect("local addr failed");
+
+        let server_hits = page_hits.clone();
+        let server_gate_open = gate_open.clone();
+        let server_gate_notify = gate_notify.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = server_hits.clone();
+                let gate_open = server_gate_open.clone();
+                let gate_notify = server_gate_notify.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+
+                    let (page_idx, body): (usize, &[u8]) = if req.starts_with("GET /page0.png") {
+                        (0, b"\x89PNG\r\n\x1a\nStagedPage0")
+                    } else if req.starts_with("GET /page1.png") {
+                        (1, b"\x89PNG\r\n\x1a\nStagedPage1")
+                    } else if req.starts_with("GET /page2.png") {
+                        (2, b"\x89PNG\r\n\x1a\nStagedPage2")
+                    } else {
+                        (3, b"\x89PNG\r\n\x1a\nStagedPage3")
+                    };
+
+                    if page_idx >= 2 {
+                        while !gate_open.load(Ordering::SeqCst) {
+                            let mut notified = std::pin::pin!(gate_notify.notified());
+                            let _ = notified.as_mut().enable();
+                            if gate_open.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    }
+
+                    hits[page_idx].fetch_add(1, Ordering::SeqCst);
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let downloader = Downloader::new(db.clone(), temp_dir.path().to_path_buf());
+
+        let urls = vec![
+            format!("http://{}/page0.png", local_addr),
+            format!("http://{}/page1.png", local_addr),
+            format!("http://{}/page2.png", local_addr),
+            format!("http://{}/page3.png", local_addr),
+        ];
+        let provider = Arc::new(MockSourceProvider {
+            page_urls: urls,
+            fail: false,
+        });
+
+        let ch = sample_chapter("ch-pause-resume", "5");
+        downloader
+            .enqueue("manga-pause", "Pause Test Manga", &ch, provider)
+            .expect("enqueue failed");
+
+        // Wait until the first 2 pages have been downloaded and staged on disk
+        let mut reached_two = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(t) = downloader
+                .get_tasks()
+                .iter()
+                .find(|t| t.id == "ch-pause-resume")
+            {
+                if t.downloaded_pages == 2 && t.total_pages == 4 {
+                    reached_two = true;
+                    break;
+                }
+            }
+        }
+        assert!(reached_two, "Task did not stage the first 2 pages in time");
+
+        // Pause mid-chapter while pages 2 & 3 are still gated
+        downloader.pause("ch-pause-resume");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let paused_task = downloader
+            .get_tasks()
+            .into_iter()
+            .find(|t| t.id == "ch-pause-resume")
+            .expect("paused task missing");
+        assert_eq!(paused_task.status, DownloadStatus::Paused);
+        assert_eq!(paused_task.downloaded_pages, 2);
+        assert_eq!(paused_task.total_pages, 4);
+
+        // Verify staged page files are preserved on disk
+        let staging_dir =
+            staging_dir_for_task(temp_dir.path(), "Pause Test Manga", "ch-pause-resume");
+        assert!(
+            staging_dir.exists(),
+            "Staging directory should be preserved on pause"
+        );
+        assert!(staged_page_path(&staging_dir, 0).is_file());
+        assert!(staged_page_path(&staging_dir, 1).is_file());
+        assert!(!staged_page_path(&staging_dir, 2).exists());
+        assert!(!staged_page_path(&staging_dir, 3).exists());
+
+        // Verify persisted progress in SQLite
+        let db_tasks = db.load_download_tasks().expect("load_download_tasks failed");
+        let db_paused = db_tasks
+            .iter()
+            .find(|t| t.id == "ch-pause-resume")
+            .expect("paused task missing from SQLite");
+        assert_eq!(db_paused.status, DownloadStatus::Paused);
+        assert_eq!(db_paused.downloaded_pages, 2);
+        assert_eq!(db_paused.total_pages, 4);
+
+        // Record server hit counts for already-downloaded pages before resuming
+        assert_eq!(page_hits[0].load(Ordering::SeqCst), 1);
+        assert_eq!(page_hits[1].load(Ordering::SeqCst), 1);
+
+        // Unblock remaining pages and resume
+        gate_open.store(true, Ordering::SeqCst);
+        gate_notify.notify_waiters();
+        downloader.resume("ch-pause-resume");
+
+        let mut completed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(t) = downloader
+                .get_tasks()
+                .iter()
+                .find(|t| t.id == "ch-pause-resume")
+            {
+                if t.status == DownloadStatus::Completed {
+                    assert_eq!(t.downloaded_pages, 4);
+                    assert_eq!(t.total_pages, 4);
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            completed,
+            "Resumed task did not reach Completed status in time"
+        );
+
+        // Already-downloaded pages must have 0 additional network hits on resume
+        assert_eq!(
+            page_hits[0].load(Ordering::SeqCst),
+            1,
+            "Page 0 should not be re-downloaded on resume"
+        );
+        assert_eq!(
+            page_hits[1].load(Ordering::SeqCst),
+            1,
+            "Page 1 should not be re-downloaded on resume"
+        );
+        assert!(
+            page_hits[2].load(Ordering::SeqCst) >= 1,
+            "Page 2 should be downloaded on resume"
+        );
+        assert!(
+            page_hits[3].load(Ordering::SeqCst) >= 1,
+            "Page 3 should be downloaded on resume"
+        );
+
+        // Verify staging directory is cleaned up after CBZ creation
+        assert!(
+            !staging_dir.exists(),
+            "Staging directory should be removed after completion"
+        );
+
+        // Verify final CBZ contains all 4 pages with expected contents
+        let expected_cbz = temp_dir
+            .path()
+            .join("Pause Test Manga")
+            .join(cbz_filename_for_chapter("5", "ch-pause-resume"));
+        assert!(expected_cbz.exists(), "Final CBZ archive missing");
+
+        let file = std::fs::File::open(&expected_cbz).expect("open CBZ failed");
+        let mut archive = zip::ZipArchive::new(file).expect("parse CBZ failed");
+        assert_eq!(archive.len(), 4);
+
+        let expected_pages: [(&str, &[u8]); 4] = [
+            ("001.png", b"\x89PNG\r\n\x1a\nStagedPage0"),
+            ("002.png", b"\x89PNG\r\n\x1a\nStagedPage1"),
+            ("003.png", b"\x89PNG\r\n\x1a\nStagedPage2"),
+            ("004.png", b"\x89PNG\r\n\x1a\nStagedPage3"),
+        ];
+        for (name, expected_bytes) in expected_pages {
+            let mut entry = archive.by_name(name).expect("CBZ page entry missing");
+            let mut actual = Vec::new();
+            entry
+                .read_to_end(&mut actual)
+                .expect("read CBZ entry failed");
+            assert_eq!(actual.as_slice(), expected_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_cleans_up_staging_dir() {
+        let db = Database::open_in_memory().expect("db open failed");
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+
+        let paused_task = DownloadTask {
+            id: "ch-cancel-stage".to_string(),
+            manga_id: "m-cancel".to_string(),
+            manga_title: "Cancel Test Manga".to_string(),
+            chapter_id: "ch-cancel-stage".to_string(),
+            chapter_number: "3".to_string(),
+            total_pages: 4,
+            downloaded_pages: 1,
+            status: DownloadStatus::Paused,
+            source_id: PRIMARY_SOURCE_ID.to_string(),
+        };
+        db.upsert_download_task(&paused_task)
+            .expect("upsert failed");
+
+        let staging_dir =
+            staging_dir_for_task(temp_dir.path(), "Cancel Test Manga", "ch-cancel-stage");
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir failed");
+        write_staged_page(&staging_dir, 0, b"\x89PNG\r\n\x1a\nPartialPage")
+            .expect("write staged page failed");
+        assert!(staging_dir.exists());
+
+        let downloader = Downloader::new(db, temp_dir.path().to_path_buf());
+        downloader.cancel("ch-cancel-stage");
+
+        assert!(downloader.get_tasks().is_empty());
+        assert!(
+            !staging_dir.exists(),
+            "Staging directory should be removed when task is cancelled"
         );
     }
 }

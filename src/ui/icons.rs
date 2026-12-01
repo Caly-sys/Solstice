@@ -3,6 +3,8 @@
 //! Replaces all unicode/tofu glyphs with embedded vector SVG icons
 //! using `iced::widget::svg`.
 
+use std::sync::OnceLock;
+
 use iced::widget::svg::{Handle, Svg};
 use iced::{Color, Theme};
 
@@ -52,15 +54,36 @@ pub const COLOR_ACTIVE: Color = Color::WHITE;
 /// #C4B5FD - Bright celestial lavender highlight
 pub const COLOR_LAVENDER: Color = Color { r: 0.769, g: 0.710, b: 0.992, a: 1.0 };
 
-/// Create a themed SVG widget from raw SVG bytes.
-/// Defaults to `COLOR_INACTIVE` (#9CA3AF) so icons are never invisible black.
-pub fn svg_icon(bytes: &'static [u8], size: f32) -> Svg<'static, Theme> {
-    iced::widget::svg(Handle::from_memory(bytes))
+fn cached_handle(slot: &'static OnceLock<Handle>, bytes: &'static [u8]) -> Handle {
+    slot.get_or_init(|| Handle::from_memory(bytes)).clone()
+}
+
+fn svg_icon_handle(handle: Handle, size: f32) -> Svg<'static, Theme> {
+    iced::widget::svg(handle)
         .width(size)
         .height(size)
         .style(|_theme, _status| iced::widget::svg::Style {
             color: Some(COLOR_INACTIVE),
         })
+}
+
+fn svg_icon_handle_colored(
+    handle: Handle,
+    size: f32,
+    color: Color,
+) -> Svg<'static, Theme> {
+    iced::widget::svg(handle)
+        .width(size)
+        .height(size)
+        .style(move |_theme, _status| iced::widget::svg::Style {
+            color: Some(color),
+        })
+}
+
+/// Create a themed SVG widget from raw SVG bytes.
+/// Defaults to `COLOR_INACTIVE` (#9CA3AF) so icons are never invisible black.
+pub fn svg_icon(bytes: &'static [u8], size: f32) -> Svg<'static, Theme> {
+    svg_icon_handle(Handle::from_memory(bytes), size)
 }
 
 /// Create a colored SVG widget with explicit color override.
@@ -69,301 +92,76 @@ pub fn svg_icon_colored(
     size: f32,
     color: Color,
 ) -> Svg<'static, Theme> {
-    iced::widget::svg(Handle::from_memory(bytes))
-        .width(size)
-        .height(size)
-        .style(move |_theme, _status| iced::widget::svg::Style {
-            color: Some(color),
-        })
+    svg_icon_handle_colored(Handle::from_memory(bytes), size, color)
+}
+
+macro_rules! cached_icon_pair {
+    ($fn_name:ident, $colored_name:ident, $static_name:ident, $bytes:expr) => {
+        static $static_name: OnceLock<Handle> = OnceLock::new();
+
+        pub fn $fn_name(size: f32) -> Svg<'static, Theme> {
+            svg_icon_handle(cached_handle(&$static_name, $bytes), size)
+        }
+
+        pub fn $colored_name(size: f32, color: Color) -> Svg<'static, Theme> {
+            svg_icon_handle_colored(cached_handle(&$static_name, $bytes), size, color)
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
-// Convenience Constructors
+// Convenience Constructors (Handle-cached via OnceLock)
 // ---------------------------------------------------------------------------
-pub fn icon_home(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_HOME, size)
-}
-
-pub fn icon_home_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_HOME, size, color)
-}
-
-pub fn icon_library(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_LIBRARY, size)
-}
-
-pub fn icon_library_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_LIBRARY, size, color)
-}
-
-pub fn icon_book(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_BOOK_OPEN, size)
-}
-
-pub fn icon_book_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_BOOK_OPEN, size, color)
-}
-
-pub fn icon_heart(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_HEART, size)
-}
-
-pub fn icon_heart_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_HEART, size, color)
-}
-
-pub fn icon_download(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_DOWNLOAD, size)
-}
-
-pub fn icon_download_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_DOWNLOAD, size, color)
-}
-
-pub fn icon_browse(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_GLOBE, size)
-}
-
-pub fn icon_browse_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_GLOBE, size, color)
-}
-
-pub fn icon_globe(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_GLOBE, size)
-}
-
-pub fn icon_globe_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_GLOBE, size, color)
-}
-
-pub fn icon_search(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SEARCH, size)
-}
-
-pub fn icon_search_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SEARCH, size, color)
-}
-
-pub fn icon_history(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_HISTORY, size)
-}
-
-pub fn icon_history_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_HISTORY, size, color)
-}
-
-pub fn icon_settings(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SETTINGS, size)
-}
-
-pub fn icon_settings_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SETTINGS, size, color)
-}
-
-pub fn icon_moon(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_MOON, size)
-}
-
-pub fn icon_moon_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_MOON, size, color)
-}
-
-pub fn icon_sun(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SUN, size)
-}
-
-pub fn icon_sun_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SUN, size, color)
-}
-
-pub fn icon_refresh(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_REFRESH, size)
-}
-
-pub fn icon_refresh_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_REFRESH, size, color)
-}
-
-pub fn icon_folder(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_FOLDER, size)
-}
-
-pub fn icon_folder_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_FOLDER, size, color)
-}
-
-pub fn icon_info(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_INFO, size)
-}
-
-pub fn icon_info_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_INFO, size, color)
-}
-
-pub fn icon_check(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_CHECK, size)
-}
-
-pub fn icon_check_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_CHECK, size, color)
-}
-
-pub fn icon_play(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_PLAY, size)
-}
-
-pub fn icon_play_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_PLAY, size, color)
-}
-
-pub fn icon_chevron_left(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_CHEVRON_LEFT, size)
-}
-
-pub fn icon_chevron_left_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_CHEVRON_LEFT, size, color)
-}
-
-pub fn icon_chevron_right(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_CHEVRON_RIGHT, size)
-}
-
-pub fn icon_chevron_right_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_CHEVRON_RIGHT, size, color)
-}
-
-pub fn icon_star(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_STAR, size)
-}
-
-pub fn icon_star_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_STAR, size, color)
-}
-
-pub fn icon_sparkles(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SPARKLES, size)
-}
-
-pub fn icon_sparkles_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SPARKLES, size, color)
-}
-
-pub fn icon_plus(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_PLUS, size)
-}
-
-pub fn icon_plus_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_PLUS, size, color)
-}
-
-pub fn icon_x(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_X, size)
-}
-
-pub fn icon_x_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_X, size, color)
-}
-
-pub fn icon_pause(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_PAUSE, size)
-}
-
-pub fn icon_pause_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_PAUSE, size, color)
-}
-
-pub fn icon_trash(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_TRASH, size)
-}
-
-pub fn icon_trash_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_TRASH, size, color)
-}
-
-pub fn icon_arrow_left(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_ARROW_LEFT, size)
-}
-
-pub fn icon_arrow_left_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_ARROW_LEFT, size, color)
-}
-
-pub fn icon_sliders(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SLIDERS, size)
-}
-
-pub fn icon_sliders_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SLIDERS, size, color)
-}
-
-pub fn icon_maximize(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_MAXIMIZE_2, size)
-}
-
-pub fn icon_maximize_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_MAXIMIZE_2, size, color)
-}
-
-pub fn icon_minimize(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_MINIMIZE_2, size)
-}
-
-pub fn icon_minimize_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_MINIMIZE_2, size, color)
-}
-
-pub fn icon_arrow_left_right(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_ARROW_LEFT_RIGHT, size)
-}
-
-pub fn icon_arrow_left_right_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_ARROW_LEFT_RIGHT, size, color)
-}
-
-pub fn icon_file(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_FILE, size)
-}
-
-pub fn icon_file_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_FILE, size, color)
-}
-
-pub fn icon_minus(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_MINUS, size)
-}
-
-pub fn icon_minus_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_MINUS, size, color)
-}
-
-pub fn icon_square(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_SQUARE, size)
-}
-
-pub fn icon_square_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_SQUARE, size, color)
-}
-
-pub fn icon_copy(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_COPY, size)
-}
-
-pub fn icon_copy_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_COPY, size, color)
-}
-
-pub fn icon_trash_2(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_TRASH_2, size)
-}
-
-pub fn icon_trash_2_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_TRASH_2, size, color)
-}
-
-pub fn icon_external_link(size: f32) -> Svg<'static, Theme> {
-    svg_icon(BYTES_EXTERNAL_LINK, size)
-}
-
-pub fn icon_external_link_colored(size: f32, color: Color) -> Svg<'static, Theme> {
-    svg_icon_colored(BYTES_EXTERNAL_LINK, size, color)
+cached_icon_pair!(icon_home, icon_home_colored, HANDLE_HOME, BYTES_HOME);
+cached_icon_pair!(icon_library, icon_library_colored, HANDLE_LIBRARY, BYTES_LIBRARY);
+cached_icon_pair!(icon_book, icon_book_colored, HANDLE_BOOK_OPEN, BYTES_BOOK_OPEN);
+cached_icon_pair!(icon_heart, icon_heart_colored, HANDLE_HEART, BYTES_HEART);
+cached_icon_pair!(icon_download, icon_download_colored, HANDLE_DOWNLOAD, BYTES_DOWNLOAD);
+cached_icon_pair!(icon_browse, icon_browse_colored, HANDLE_BROWSE, BYTES_GLOBE);
+cached_icon_pair!(icon_globe, icon_globe_colored, HANDLE_GLOBE, BYTES_GLOBE);
+cached_icon_pair!(icon_search, icon_search_colored, HANDLE_SEARCH, BYTES_SEARCH);
+cached_icon_pair!(icon_history, icon_history_colored, HANDLE_HISTORY, BYTES_HISTORY);
+cached_icon_pair!(icon_settings, icon_settings_colored, HANDLE_SETTINGS, BYTES_SETTINGS);
+cached_icon_pair!(icon_moon, icon_moon_colored, HANDLE_MOON, BYTES_MOON);
+cached_icon_pair!(icon_sun, icon_sun_colored, HANDLE_SUN, BYTES_SUN);
+cached_icon_pair!(icon_refresh, icon_refresh_colored, HANDLE_REFRESH, BYTES_REFRESH);
+cached_icon_pair!(icon_folder, icon_folder_colored, HANDLE_FOLDER, BYTES_FOLDER);
+cached_icon_pair!(icon_info, icon_info_colored, HANDLE_INFO, BYTES_INFO);
+cached_icon_pair!(icon_check, icon_check_colored, HANDLE_CHECK, BYTES_CHECK);
+cached_icon_pair!(icon_play, icon_play_colored, HANDLE_PLAY, BYTES_PLAY);
+cached_icon_pair!(icon_chevron_left, icon_chevron_left_colored, HANDLE_CHEVRON_LEFT, BYTES_CHEVRON_LEFT);
+cached_icon_pair!(icon_chevron_right, icon_chevron_right_colored, HANDLE_CHEVRON_RIGHT, BYTES_CHEVRON_RIGHT);
+cached_icon_pair!(icon_star, icon_star_colored, HANDLE_STAR, BYTES_STAR);
+cached_icon_pair!(icon_sparkles, icon_sparkles_colored, HANDLE_SPARKLES, BYTES_SPARKLES);
+cached_icon_pair!(icon_plus, icon_plus_colored, HANDLE_PLUS, BYTES_PLUS);
+cached_icon_pair!(icon_x, icon_x_colored, HANDLE_X, BYTES_X);
+cached_icon_pair!(icon_pause, icon_pause_colored, HANDLE_PAUSE, BYTES_PAUSE);
+cached_icon_pair!(icon_trash, icon_trash_colored, HANDLE_TRASH, BYTES_TRASH);
+cached_icon_pair!(icon_arrow_left, icon_arrow_left_colored, HANDLE_ARROW_LEFT, BYTES_ARROW_LEFT);
+cached_icon_pair!(icon_sliders, icon_sliders_colored, HANDLE_SLIDERS, BYTES_SLIDERS);
+cached_icon_pair!(icon_maximize, icon_maximize_colored, HANDLE_MAXIMIZE, BYTES_MAXIMIZE_2);
+cached_icon_pair!(icon_minimize, icon_minimize_colored, HANDLE_MINIMIZE, BYTES_MINIMIZE_2);
+cached_icon_pair!(icon_arrow_left_right, icon_arrow_left_right_colored, HANDLE_ARROW_LEFT_RIGHT, BYTES_ARROW_LEFT_RIGHT);
+cached_icon_pair!(icon_file, icon_file_colored, HANDLE_FILE, BYTES_FILE);
+cached_icon_pair!(icon_minus, icon_minus_colored, HANDLE_MINUS, BYTES_MINUS);
+cached_icon_pair!(icon_square, icon_square_colored, HANDLE_SQUARE, BYTES_SQUARE);
+cached_icon_pair!(icon_copy, icon_copy_colored, HANDLE_COPY, BYTES_COPY);
+cached_icon_pair!(icon_trash_2, icon_trash_2_colored, HANDLE_TRASH_2, BYTES_TRASH_2);
+cached_icon_pair!(icon_external_link, icon_external_link_colored, HANDLE_EXTERNAL_LINK, BYTES_EXTERNAL_LINK);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_handles_are_cached_across_calls() {
+        let first = cached_handle(&HANDLE_HOME, BYTES_HOME);
+        let second = cached_handle(&HANDLE_HOME, BYTES_HOME);
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first, second);
+
+        let a = cached_handle(&HANDLE_GLOBE, BYTES_GLOBE);
+        let b = cached_handle(&HANDLE_SEARCH, BYTES_SEARCH);
+        assert_ne!(a.id(), b.id());
+    }
 }

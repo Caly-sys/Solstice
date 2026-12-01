@@ -38,6 +38,12 @@ pub trait BookContainer: Send + Sync {
         Vec::new()
     }
 
+    /// Whether this book should be rendered as page images (true for CBZ/manga/image-based EPUBs;
+    /// false for reflowable text EPUBs).
+    fn is_image_based(&self) -> bool {
+        true
+    }
+
     /// Return EPUB spine item content if this is an EPUB book.
     fn load_epub_spine(&self, _index: usize) -> Result<EpubSpineItem> {
         anyhow::bail!("This book container does not support EPUB spine loading")

@@ -315,6 +315,7 @@ mod tests {
                         current_page: 0,
                         total_pages: 0,
                     },
+                    source_id: "mangadex".into(),
                 },
                 DownloadTask {
                     id: "task-completed".into(),
@@ -325,6 +326,7 @@ mod tests {
                     total_pages: 15,
                     downloaded_pages: 15,
                     status: DownloadStatus::Completed,
+                    source_id: "mangadex".into(),
                 },
                 DownloadTask {
                     id: "task-paused".into(),
@@ -335,6 +337,7 @@ mod tests {
                     total_pages: 20,
                     downloaded_pages: 5,
                     status: DownloadStatus::Paused,
+                    source_id: "mangadex".into(),
                 },
             ],
         };
@@ -355,6 +358,7 @@ mod tests {
                     total_pages: 10,
                     downloaded_pages: 2,
                     status: DownloadStatus::Pending,
+                    source_id: "mangadex".into(),
                 },
                 DownloadTask {
                     id: "task-2".into(),
@@ -365,6 +369,7 @@ mod tests {
                     total_pages: 10,
                     downloaded_pages: 10,
                     status: DownloadStatus::Completed,
+                    source_id: "mangadex".into(),
                 },
             ],
         };

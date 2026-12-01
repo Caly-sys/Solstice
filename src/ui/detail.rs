@@ -8,11 +8,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, Image, Space,
+    button, checkbox, column, container, row, scrollable, text, Space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Task};
 
 use crate::types::{ChapterItem, MangaDetail};
+use crate::ui::components::clipped_image::ClippedImage;
 use crate::ui::icons;
 use crate::ui::theme;
 
@@ -125,7 +126,7 @@ impl DetailView {
 
     fn render_hero(&self) -> Element<'_, DetailMessage> {
         let cover_view: Element<'_, DetailMessage> = if let Some(ref path) = self.cached_cover {
-            Image::new(iced::widget::image::Handle::from_path(path))
+            ClippedImage::new(iced::widget::image::Handle::from_path(path))
                 .content_fit(ContentFit::Cover)
                 .width(Length::Fixed(160.0))
                 .height(Length::Fixed(240.0))

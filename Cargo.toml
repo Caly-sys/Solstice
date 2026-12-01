@@ -1,6 +1,6 @@
 [package]
 name = "solstice"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "A lightweight, pure-Rust desktop reader for manga, comics, and light novels"
 
@@ -13,10 +13,10 @@ name = "solstice"
 path = "src/main.rs"
 
 [dependencies]
-iced = { version = "0.13.1", features = ["image", "tokio", "svg"] }
+iced = { version = "0.13.1", features = ["image", "tokio", "svg", "advanced"] }
 tokio = { version = "1.43", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "2.2", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 lru = "0.13"
 epub = "2.1"
@@ -29,9 +29,18 @@ walkdir = "2.5"
 directories = "6.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 async-trait = "0.1"
+open = "5.3"
+url = "2.5"
+roxmltree = "0.20"
+base64 = "0.22"
 
 [build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

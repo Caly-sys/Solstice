@@ -8,8 +8,9 @@ pub use solstice::sources;
 pub use solstice::types;
 pub use solstice::ui;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use iced::event::{self, Event};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key};
@@ -21,7 +22,7 @@ use downloader::Downloader;
 use formats::BookContainer;
 use pipeline::PagePipeline;
 use sources::mangadex::MangaDexProvider;
-use sources::SourceRegistry;
+use sources::{build_source_from_config, download_image_to_cache, MangaSource, SourceRegistry, PRIMARY_SOURCE_ID};
 use types::{BookFormat, BookMetadata, MangaDetail, MangaItem, NavTab, PageData, ReadingDirection, SpreadMode};
 use ui::browse::{BrowseCategory, BrowseMessage, BrowseView};
 use ui::components::manga_card::CardMessage;
@@ -54,6 +55,13 @@ struct NextChapterStaging {
     pages: Vec<PageData>,
 }
 
+#[derive(Default, Clone)]
+struct CachedSourceBrowse {
+    shelves: HashMap<types::DiscoverySectionKind, Vec<MangaItem>>,
+    catalog_items: Vec<MangaItem>,
+    catalog_total: usize,
+}
+
 // ============================================================================
 // APPLICATION VIEWS & STATE
 // ============================================================================
@@ -84,8 +92,10 @@ pub enum AppView {
 pub struct SolsticeApp {
     db: Database,
     downloader: Downloader,
-    source_registry: SourceRegistry,
+    source_registry: Arc<RwLock<SourceRegistry>>,
     mangadex: Arc<MangaDexProvider>,
+    active_source_id: String,
+    active_remote_source_id: String,
     shell_state: ShellState,
     view: AppView,
     fullscreen: bool,
@@ -100,7 +110,16 @@ pub struct SolsticeApp {
     long_strip_padding: f32,
     auto_crop_margins: bool,
     load_generation: u64,
+    discovery_generation: u64,
+    catalog_generation: u64,
+    cached_source_browse: HashMap<String, CachedSourceBrowse>,
+    cached_covers: HashMap<String, PathBuf>,
+    in_flight_covers: std::collections::HashSet<String>,
+    cover_http_client: reqwest::Client,
+    cover_semaphore: Arc<tokio::sync::Semaphore>,
     pending_reader_prefs: Option<ReaderViewPrefs>,
+    in_flight_pages: std::collections::HashSet<(usize, bool)>,
+    last_persisted_manga_progress: Option<(i64, String, usize)>,
     next_chapter_staging: Option<NextChapterStaging>,
     next_chapter_prefetch_inflight: Option<(String, u64)>,
     active_remote_cover_url: String,
@@ -141,6 +160,7 @@ pub enum AppMessage {
     },
     RemoteChapterOpened {
         generation: u64,
+        source_id: String,
         manga_id: String,
         manga_title: String,
         cover_url: String,
@@ -165,6 +185,12 @@ pub enum AppMessage {
         generation: u64,
         page: PageData,
     },
+    PageLoadFailed {
+        generation: u64,
+        page_index: usize,
+        auto_crop: bool,
+        error: Option<String>,
+    },
     NextChapterStaged {
         generation: u64,
         chapter_id: String,
@@ -177,6 +203,22 @@ pub enum AppMessage {
         item: types::EpubSpineItem,
     },
     PopularLoaded(Result<Vec<MangaItem>, String>),
+    DiscoveryShelfLoaded {
+        generation: u64,
+        source_id: String,
+        section: types::DiscoverySectionKind,
+        result: Result<Vec<MangaItem>, String>,
+    },
+    CatalogPageLoaded {
+        generation: u64,
+        source_id: String,
+        offset: usize,
+        result: Result<(Vec<MangaItem>, usize), String>,
+    },
+    SourceTestFinished {
+        source_id: Option<String>,
+        result: Result<String, String>,
+    },
     MangaDetailLoaded {
         generation: u64,
         result: Result<(MangaDetail, Option<PathBuf>), String>,
@@ -185,7 +227,7 @@ pub enum AppMessage {
         manga_id: String,
         path: PathBuf,
     },
-    CoverCacheSkipped,
+    CoverCacheSkipped(String),
     OperationFailed(String),
 }
 
@@ -209,15 +251,25 @@ impl std::fmt::Debug for AppMessage {
             Self::RemoteChapterOpened { chapter_id, .. } => write!(f, "RemoteChapterOpened({})", chapter_id),
             Self::LocalChapterOpened { chapter, .. } => write!(f, "LocalChapterOpened({:?})", chapter.title),
             Self::PageDataLoaded { page, .. } => write!(f, "PageDataLoaded({})", page.page_index),
+            Self::PageLoadFailed { page_index, .. } => write!(f, "PageLoadFailed({})", page_index),
             Self::NextChapterStaged { chapter_id, pages, .. } => {
                 write!(f, "NextChapterStaged({}, {} pages)", chapter_id, pages.len())
             }
             Self::NextChapterPrefetchFailed => write!(f, "NextChapterPrefetchFailed"),
             Self::EpubSpineLoaded { item, .. } => write!(f, "EpubSpineLoaded({})", item.index),
             Self::PopularLoaded(_) => write!(f, "PopularLoaded"),
+            Self::DiscoveryShelfLoaded { section, .. } => {
+                write!(f, "DiscoveryShelfLoaded({:?})", section)
+            }
+            Self::CatalogPageLoaded { offset, .. } => {
+                write!(f, "CatalogPageLoaded(offset={})", offset)
+            }
             Self::MangaDetailLoaded { .. } => write!(f, "MangaDetailLoaded"),
+            Self::SourceTestFinished { source_id, .. } => {
+                write!(f, "SourceTestFinished({:?})", source_id)
+            }
             Self::CoverCached { manga_id, .. } => write!(f, "CoverCached({})", manga_id),
-            Self::CoverCacheSkipped => write!(f, "CoverCacheSkipped"),
+            Self::CoverCacheSkipped(id) => write!(f, "CoverCacheSkipped({})", id),
             Self::OperationFailed(e) => write!(f, "OperationFailed({})", e),
         }
     }
@@ -228,6 +280,13 @@ impl std::fmt::Debug for AppMessage {
 // ============================================================================
 
 fn main() -> iced::Result {
+    // Enforce a single Solstice GUI instance on Windows: if already running,
+    // restore & focus the existing window and exit cleanly without opening a 2nd window.
+    let _single_instance_guard = match acquire_single_instance_guard() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let icon = {
         let icon_bytes = include_bytes!("../assets/icon_256.png");
         let img = image::load_from_memory(icon_bytes).expect("embedded icon must decode");
@@ -348,8 +407,30 @@ impl SolsticeApp {
         let mangadex = Arc::new(MangaDexProvider::new());
         mangadex.set_preferred_language(&preferred_language);
 
-        let mut source_registry = SourceRegistry::new();
-        source_registry.register(mangadex.clone());
+        let mut registry = SourceRegistry::with_mangadex(mangadex.clone());
+        let custom_sources = db.list_custom_sources().unwrap_or_default();
+        let source_load_errors = registry.reload_custom_sources(&custom_sources);
+        if !source_load_errors.is_empty() && startup_error.is_none() {
+            startup_error = Some(source_load_errors.join(" | "));
+        }
+        let source_registry = Arc::new(RwLock::new(registry));
+        downloader.set_source_registry(source_registry.clone());
+
+        let saved_active_source = db
+            .get_setting("active_source_id")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| PRIMARY_SOURCE_ID.to_string());
+        let active_source_id = source_registry
+            .read()
+            .ok()
+            .and_then(|reg| {
+                reg.list_summaries()
+                    .into_iter()
+                    .find(|s| s.id == saved_active_source)
+                    .map(|s| s.id)
+            })
+            .unwrap_or_else(|| PRIMARY_SOURCE_ID.to_string());
 
         let favorites_count = db.list_favorite_series().map(|v| v.len()).unwrap_or(0);
 
@@ -361,26 +442,23 @@ impl SolsticeApp {
             ..Default::default()
         };
 
-        let browse = BrowseView {
-            is_loading: true,
-            ..Default::default()
-        };
+        let cover_http_client = reqwest::Client::builder()
+            .user_agent("Solstice/0.3 (github.com/Caly-sys/Solstice)")
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
-        let provider = source_registry.default_source();
-        let load_popular = Task::perform(
-            async move {
-                provider.get_popular(1).await.map_err(|e| e.to_string())
-            },
-            AppMessage::PopularLoaded,
-        );
+        let placeholder_browse = BrowseView::default();
 
-        let app = Self {
+        let mut app = Self {
             db,
             downloader,
             source_registry,
             mangadex,
+            active_source_id: active_source_id.clone(),
+            active_remote_source_id: active_source_id,
             shell_state,
-            view: AppView::Browse(browse),
+            view: AppView::Browse(placeholder_browse),
             fullscreen: false,
             active_window_id: None,
             covers_dir,
@@ -393,7 +471,16 @@ impl SolsticeApp {
             long_strip_padding,
             auto_crop_margins,
             load_generation: 0,
+            discovery_generation: 0,
+            catalog_generation: 0,
+            cached_source_browse: HashMap::new(),
+            cached_covers: HashMap::new(),
+            in_flight_covers: std::collections::HashSet::new(),
+            cover_http_client,
+            cover_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
             pending_reader_prefs: None,
+            in_flight_pages: std::collections::HashSet::new(),
+            last_persisted_manga_progress: None,
             next_chapter_staging: None,
             next_chapter_prefetch_inflight: None,
             active_remote_cover_url: String::new(),
@@ -401,22 +488,37 @@ impl SolsticeApp {
             window_size: iced::Size::new(1320.0, 860.0),
         };
 
-        let init_task = window::get_latest().map(AppMessage::WindowIdReceived);
+        app.view = AppView::Browse(app.build_browse_view(false));
 
-        (app, Task::batch([init_task, load_popular]))
+        let init_task = window::get_latest().map(AppMessage::WindowIdReceived);
+        let initial_browse_task = app.load_active_browse_content();
+
+        (app, Task::batch([init_task, initial_browse_task]))
     }
 
     pub fn subscription(&self) -> Subscription<AppMessage> {
-        let events = event::listen().map(AppMessage::Event);
-        let timer = iced::time::every(std::time::Duration::from_millis(500)).map(|_| AppMessage::Tick);
-        Subscription::batch([events, timer])
+        let events = if matches!(self.view, AppView::Library(_)) {
+            event::listen_with(filter_library_events)
+        } else {
+            event::listen_with(filter_app_events)
+        };
+
+        if self.shell_state.downloads_count > 0 || matches!(self.view, AppView::Downloads(_)) {
+            let timer =
+                iced::time::every(std::time::Duration::from_millis(500)).map(|_| AppMessage::Tick);
+            Subscription::batch([events, timer])
+        } else {
+            events
+        }
     }
 
     pub fn update(&mut self, message: AppMessage) -> Task<AppMessage> {
         match message {
-            // Window ID tracking
+            // Window ID tracking (single primary window guard)
             AppMessage::WindowIdReceived(id) => {
-                self.active_window_id = id;
+                if let Some(win_id) = id {
+                    let _ = register_primary_window_id(&mut self.active_window_id, win_id);
+                }
                 Task::none()
             }
 
@@ -434,8 +536,14 @@ impl SolsticeApp {
             // Fullscreen Toggling
             AppMessage::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
-                if let AppView::Manga { ref mut reader, .. } = self.view {
-                    reader.is_fullscreen = self.fullscreen;
+                match &mut self.view {
+                    AppView::Manga { reader, .. } => {
+                        reader.is_fullscreen = self.fullscreen;
+                    }
+                    AppView::Epub { reader, .. } => {
+                        reader.is_fullscreen = self.fullscreen;
+                    }
+                    _ => {}
                 }
                 let target_mode = if self.fullscreen {
                     Mode::Fullscreen
@@ -464,6 +572,8 @@ impl SolsticeApp {
                 self.shell_state.window_size = size;
                 if let AppView::Library(ref mut library) = self.view {
                     library.window_size = size;
+                } else if let AppView::Browse(ref mut browse) = self.view {
+                    browse.viewport_width = (size.width - ui::shell::SHELL_RAIL_WIDTH).max(320.0);
                 }
                 Task::none()
             }
@@ -519,6 +629,7 @@ impl SolsticeApp {
             // Asynchronous Remote Chapter Opened (Streaming)
             AppMessage::RemoteChapterOpened {
                 generation,
+                source_id,
                 manga_id,
                 manga_title,
                 cover_url,
@@ -536,6 +647,11 @@ impl SolsticeApp {
                 let prefs = self.pending_reader_prefs.take();
                 self.release_active_reader_handles();
                 self.active_remote_cover_url = cover_url.clone();
+                self.active_remote_source_id = if source_id.trim().is_empty() {
+                    PRIMARY_SOURCE_ID.to_string()
+                } else {
+                    source_id.clone()
+                };
 
                 let total_pages = container.page_count();
                 let start_page = if let Some(p) = initial_page {
@@ -556,6 +672,7 @@ impl SolsticeApp {
 
                 let _ = self.db.upsert_online_history(&db::OnlineHistoryEntry {
                     id: 0,
+                    source_id: self.active_remote_source_id.clone(),
                     manga_id: manga_id.clone(),
                     manga_title: manga_title.clone(),
                     cover_url,
@@ -597,7 +714,9 @@ impl SolsticeApp {
                     total_pages,
                 };
 
-                self.ensure_pages_loaded()
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                Task::batch([load_task, scroll_task])
             }
 
             // Asynchronous Local Chapter Opened
@@ -619,7 +738,7 @@ impl SolsticeApp {
                 self.release_active_reader_handles();
 
                 match format {
-                    BookFormat::Epub => {
+                    BookFormat::Epub if !container.is_image_based() => {
                         let total_spines = container.page_count();
                         let start_spine = if let Some(p) = initial_page {
                             p.min(total_spines.saturating_sub(1))
@@ -627,7 +746,8 @@ impl SolsticeApp {
                             chapter.current_page.min(total_spines.saturating_sub(1))
                         };
                         let toc = container.toc();
-                        let reader = EpubReader::new(0, total_spines, start_spine, toc);
+                        let mut reader = EpubReader::new(0, total_spines, start_spine, toc);
+                        reader.is_fullscreen = self.fullscreen;
                         let local_chapter_id = chapter.id;
 
                         self.view = AppView::Epub {
@@ -655,7 +775,7 @@ impl SolsticeApp {
                             },
                         )
                     }
-                    BookFormat::Cbz => {
+                    BookFormat::Cbz | BookFormat::Epub => {
                         let total_pages = container.page_count();
                         let start_page = if let Some(p) = initial_page {
                             p.min(total_pages.saturating_sub(1))
@@ -690,7 +810,9 @@ impl SolsticeApp {
                             total_pages,
                         };
 
-                        self.ensure_pages_loaded()
+                        let load_task = self.ensure_pages_loaded();
+                        let scroll_task = self.sync_long_strip_scroll();
+                        Task::batch([load_task, scroll_task])
                     }
                     BookFormat::Cbr | BookFormat::Pdf => {
                         self.update(AppMessage::OperationFailed(format!(
@@ -704,16 +826,47 @@ impl SolsticeApp {
             // Asynchronously Loaded Page Data
             AppMessage::PageDataLoaded { generation, page } => {
                 if generation == self.load_generation {
+                    release_inflight_page(
+                        &mut self.in_flight_pages,
+                        (page.page_index, page.auto_cropped),
+                    );
                     let mut should_prefetch_ahead = false;
                     if let AppView::Manga { reader, .. } = &mut self.view {
                         let page_idx = page.page_index;
                         let _ = reader.update(MangaMessage::PageLoaded(page));
-                        if reader.pages_to_display().contains(&page_idx) {
+                        if reader.pages_to_display().contains(&page_idx)
+                            || !reader.prefetch_page_indices().is_empty()
+                        {
                             should_prefetch_ahead = true;
                         }
                     }
+                    let scroll_task = self.sync_long_strip_scroll();
                     if should_prefetch_ahead {
-                        return self.schedule_background_prefetch();
+                        return Task::batch([scroll_task, self.schedule_background_prefetch()]);
+                    }
+                    return scroll_task;
+                }
+                Task::none()
+            }
+
+            // Failed Page Load (clears in-flight guard so page can be retried)
+            AppMessage::PageLoadFailed {
+                generation,
+                page_index,
+                auto_crop,
+                error,
+            } => {
+                if generation == self.load_generation {
+                    release_inflight_page(&mut self.in_flight_pages, (page_index, auto_crop));
+                    if let Some(err) = error {
+                        if let AppView::Manga { reader, .. } = &mut self.view {
+                            let _ = reader.update(MangaMessage::PageFailed {
+                                page_index,
+                                error: err,
+                            });
+                        } else {
+                            self.shell_state.error_banner = Some(err);
+                        }
                     }
                 }
                 Task::none()
@@ -759,34 +912,13 @@ impl SolsticeApp {
             AppMessage::PopularLoaded(result) => {
                 match result {
                     Ok(items) => {
-                        let covers_dir = self.covers_dir.clone();
                         let items_clone = items.clone();
 
                         if let AppView::Browse(ref mut browse) = self.view {
                             let _ = browse.update(BrowseMessage::ItemsLoaded(items));
                         }
 
-                        // Background fetch covers using shared MangaDexProvider
-                        let mut cover_tasks = Vec::new();
-                        let provider = self.mangadex.clone();
-                        for item in items_clone {
-                            if !item.cover_url.is_empty() {
-                                let prov = provider.clone();
-                                let m_id = item.id.clone();
-                                let c_url = item.cover_url.clone();
-                                let c_dir = covers_dir.clone();
-                                cover_tasks.push(Task::perform(
-                                    async move {
-                                        prov.download_cover_to_cache(&m_id, &c_url, &c_dir).await
-                                    },
-                                    move |res| match res {
-                                        Ok(path) => AppMessage::CoverCached { manga_id: item.id.clone(), path },
-                                        Err(_) => AppMessage::CoverCacheSkipped,
-                                    },
-                                ));
-                            }
-                        }
-                        Task::batch(cover_tasks)
+                        self.queue_cover_downloads(PRIMARY_SOURCE_ID, &items_clone)
                     }
                     Err(e) => {
                         if let AppView::Browse(ref mut browse) = self.view {
@@ -797,15 +929,106 @@ impl SolsticeApp {
                 }
             }
 
+            // Discovery Shelf Loaded
+            AppMessage::DiscoveryShelfLoaded {
+                generation,
+                source_id,
+                section,
+                result,
+            } => {
+                if generation != self.discovery_generation || source_id != self.active_source_id {
+                    return Task::none();
+                }
+                match result {
+                    Ok(items) => {
+                        self.cached_source_browse
+                            .entry(source_id.clone())
+                            .or_default()
+                            .shelves
+                            .insert(section, items.clone());
+                        let cover_task = self.queue_cover_downloads(&source_id, &items);
+                        if let AppView::Browse(ref mut browse) = self.view {
+                            let _ = browse.update(BrowseMessage::DiscoveryShelfLoaded {
+                                section,
+                                items,
+                            });
+                        }
+                        cover_task
+                    }
+                    Err(error) => {
+                        if let AppView::Browse(ref mut browse) = self.view {
+                            let _ = browse.update(BrowseMessage::DiscoveryShelfFailed {
+                                section,
+                                error,
+                            });
+                        }
+                        Task::none()
+                    }
+                }
+            }
+
+            // Paginated Catalog Grid Page Loaded
+            AppMessage::CatalogPageLoaded {
+                generation,
+                source_id,
+                offset,
+                result,
+            } => {
+                if generation != self.catalog_generation || source_id != self.active_source_id {
+                    return Task::none();
+                }
+                match result {
+                    Ok((items, total)) => {
+                        let cover_task = self.queue_cover_downloads(&source_id, &items);
+                        if let AppView::Browse(ref mut browse) = self.view {
+                            let _ = browse.update(BrowseMessage::CatalogPageLoaded {
+                                offset,
+                                items,
+                                total,
+                            });
+                            let entry = self
+                                .cached_source_browse
+                                .entry(source_id.clone())
+                                .or_default();
+                            entry.catalog_items = browse.catalog_items.clone();
+                            entry.catalog_total = browse.catalog_total;
+                        }
+                        cover_task
+                    }
+                    Err(error) => {
+                        if let AppView::Browse(ref mut browse) = self.view {
+                            let _ = browse.update(BrowseMessage::CatalogLoadFailed(error));
+                        }
+                        Task::none()
+                    }
+                }
+            }
+
+            // Source connection test completed
+            AppMessage::SourceTestFinished { source_id, result } => {
+                if let AppView::Settings(ref mut settings) = self.view {
+                    let _ = settings.update(SettingsMessage::SourceTestCompleted {
+                        source_id,
+                        result,
+                    });
+                }
+                Task::none()
+            }
+
             // Cover Cached
             AppMessage::CoverCached { manga_id, path } => {
+                self.in_flight_covers.remove(&manga_id);
+                self.cached_covers.insert(manga_id.clone(), path.clone());
                 if let AppView::Browse(ref mut browse) = self.view {
                     let _ = browse.update(BrowseMessage::CoverCached { manga_id, path });
                 }
                 Task::none()
             }
 
-            AppMessage::CoverCacheSkipped => Task::none(),
+            AppMessage::CoverCacheSkipped(manga_id) => {
+                self.in_flight_covers.remove(&manga_id);
+                Task::none()
+            }
 
             // Manga Detail Loaded
             AppMessage::MangaDetailLoaded { generation, result } => {
@@ -818,11 +1041,12 @@ impl SolsticeApp {
                             .db
                             .is_series_in_library(&detail.item.id, &detail.item.title)
                             .unwrap_or(false);
+                        let read_ids = self
+                            .db
+                            .get_read_online_chapter_ids(&detail.item.id)
+                            .unwrap_or_default();
                         for ch in &mut detail.chapters {
-                            if let Ok(Some(entry)) = self.db.get_online_chapter_progress(&ch.id) {
-                                ch.read = entry.total_pages > 0
-                                    && entry.page_index + 1 >= entry.total_pages;
-                            }
+                            ch.read = read_ids.contains(&ch.id);
                         }
                         self.view = AppView::Detail(DetailView::new(detail, cached_cover));
                     }
@@ -850,36 +1074,60 @@ impl SolsticeApp {
             .unwrap_or(self.shell_state.favorites_count);
     }
 
-    fn persist_active_manga_progress(&self) {
-        if let AppView::Manga {
+    fn persist_active_manga_progress(&mut self) {
+        let key_and_payload = if let AppView::Manga {
             reader,
             book_id,
             total_pages,
             ..
         } = &self.view
         {
+            if !reader.can_persist_progress() {
+                return;
+            }
             let current = reader.effective_progress_page();
             let total = *total_pages;
             let b_id = *book_id;
+            let chapter_key = reader
+                .chapter_info
+                .as_ref()
+                .map(|c| c.chapter_id.clone())
+                .or_else(|| {
+                    reader.local_chapter_info.as_ref().and_then(|l| {
+                        l.all_chapters
+                            .get(l.chapter_index)
+                            .and_then(|c| c.id)
+                            .map(|id| id.to_string())
+                    })
+                })
+                .unwrap_or_default();
 
-            if b_id > 0 {
-                let _ = self.db.update_progress(b_id, current, total);
+            let key = (b_id, chapter_key, current);
+            if self.last_persisted_manga_progress.as_ref() == Some(&key) {
+                return;
             }
-            if let Some(ref local) = reader.local_chapter_info {
-                if let Some(ch) = local.all_chapters.get(local.chapter_index) {
-                    if let Some(ch_id) = ch.id {
-                        let _ = self.db.update_chapter_progress(ch_id, current, total);
-                    }
-                }
-            }
-            if let Some(ref info) = reader.chapter_info {
+
+            let local_ch_id = reader
+                .local_chapter_info
+                .as_ref()
+                .and_then(|local| local.all_chapters.get(local.chapter_index))
+                .and_then(|ch| ch.id);
+
+            let online_entry = reader.chapter_info.as_ref().map(|info| {
                 let chapter_title = info
                     .all_chapters
                     .get(info.chapter_index)
                     .map(|c| c.title.clone())
                     .unwrap_or_default();
-                let _ = self.db.upsert_online_history(&db::OnlineHistoryEntry {
+                let ch_source_id = info
+                    .all_chapters
+                    .get(info.chapter_index)
+                    .map(|c| c.source_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.active_remote_source_id.clone());
+                db::OnlineHistoryEntry {
                     id: 0,
+                    source_id: ch_source_id,
                     manga_id: info.manga_id.clone(),
                     manga_title: info.manga_title.clone(),
                     cover_url: self.active_remote_cover_url.clone(),
@@ -889,8 +1137,25 @@ impl SolsticeApp {
                     page_index: current,
                     total_pages: total,
                     updated_at: 0,
-                });
+                }
+            });
+
+            Some((key, b_id, current, total, local_ch_id, online_entry))
+        } else {
+            None
+        };
+
+        if let Some((key, b_id, current, total, local_ch_id, online_entry)) = key_and_payload {
+            if b_id > 0 {
+                let _ = self.db.update_progress(b_id, current, total);
             }
+            if let Some(ch_id) = local_ch_id {
+                let _ = self.db.update_chapter_progress(ch_id, current, total);
+            }
+            if let Some(ref entry) = online_entry {
+                let _ = self.db.upsert_online_history(entry);
+            }
+            self.last_persisted_manga_progress = Some(key);
         }
     }
 
@@ -975,20 +1240,8 @@ impl SolsticeApp {
                         Task::none()
                     }
                     NavTab::Home | NavTab::Browse => {
-                        let browse = BrowseView {
-                            is_loading: true,
-                            ..Default::default()
-                        };
-                        self.view = AppView::Browse(browse);
-
-                        // Automatically fetch MangaDex popular titles
-                        let provider = self.source_registry.default_source();
-                        Task::perform(
-                            async move {
-                                provider.get_popular(1).await.map_err(|e| e.to_string())
-                            },
-                            AppMessage::PopularLoaded,
-                        )
+                        self.view = AppView::Browse(self.build_browse_view(false));
+                        self.load_active_browse_content()
                     }
                     NavTab::Downloads => {
                         let dl_view = DownloadsView {
@@ -998,28 +1251,24 @@ impl SolsticeApp {
                         Task::none()
                     }
                     NavTab::Search => {
-                        let browse = BrowseView {
-                            is_loading: true,
-                            ..Default::default()
+                        let filter = types::CatalogFilter {
+                            sort: types::CatalogSort::Latest,
+                            origin_lang: types::OriginLangFilter::All,
+                            query: None,
                         };
-                        self.view = AppView::Browse(browse);
-
-                        let provider = self.source_registry.default_source();
-                        Task::perform(
-                            async move {
-                                provider.get_latest(1).await.map_err(|e| e.to_string())
-                            },
-                            AppMessage::PopularLoaded,
-                        )
+                        self.view = AppView::Browse(self.build_browse_view(true));
+                        self.fetch_catalog_page(filter, 0)
                     }
                     NavTab::Settings => {
+                        let custom_sources = self.db.list_custom_sources().unwrap_or_default();
                         let settings = SettingsView::new(
                             self.downloader.download_dir(),
                             self.preferred_language.clone(),
                             self.reading_direction,
                             self.concurrent_downloads,
                             self.invert_arrow_keys,
-                        );
+                        )
+                        .with_custom_sources(custom_sources);
                         self.view = AppView::Settings(settings);
                         Task::none()
                     }
@@ -1085,8 +1334,17 @@ impl SolsticeApp {
     fn handle_keyboard_shortcut(&mut self, key: Key, modifiers: keyboard::Modifiers) -> Task<AppMessage> {
         let is_reader_view = matches!(self.view, AppView::Manga { .. } | AppView::Epub { .. });
 
-        // Escape: Exit fullscreen or Return to Library / Home
+        // Escape: Close active popover first, then exit fullscreen, then return to Library / Home
         if let Key::Named(Named::Escape) = key.as_ref() {
+            if let AppView::Manga { reader, .. } = &self.view {
+                if reader.active_popover.is_some() {
+                    return self.update(AppMessage::Manga(MangaMessage::ClosePopover));
+                }
+            } else if let AppView::Epub { reader, .. } = &self.view {
+                if reader.active_popover.is_some() {
+                    return self.update(AppMessage::Epub(EpubMessage::ClosePopover));
+                }
+            }
             if self.fullscreen {
                 return self.update(AppMessage::ToggleFullscreen);
             } else if matches!(self.view, AppView::Manga { .. } | AppView::Epub { .. }) {
@@ -1233,12 +1491,68 @@ impl SolsticeApp {
                         Task::none()
                     }
                 }
-                // 'o' / 'O' or 'h' / 'H': Toggle OSD
+                // 'o' / 'O' or 'h' / 'H': Toggle HUD
                 Key::Character("o") | Key::Character("O") | Key::Character("h") | Key::Character("H") => {
-                    if let AppView::Manga { .. } = &mut self.view {
+                    if let AppView::Manga { .. } = &self.view {
                         self.update(AppMessage::Manga(MangaMessage::ToggleOsd))
-                    } else if let AppView::Epub { .. } = &mut self.view {
-                        self.update(AppMessage::Epub(EpubMessage::ToggleToc))
+                    } else if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::ToggleHud))
+                    } else {
+                        Task::none()
+                    }
+                }
+                // '?': Toggle Keyboard Shortcuts popover
+                Key::Character("?") => {
+                    if let AppView::Manga { .. } = &self.view {
+                        self.update(AppMessage::Manga(MangaMessage::TogglePopover(
+                            ui::manga::ReaderPopover::Shortcuts,
+                        )))
+                    } else if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::TogglePopover(
+                            ui::epub::EpubPopover::Shortcuts,
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+                // EPUB-specific quick keys: T (TOC), S (Settings), I (Shortcuts), +/- (font size)
+                Key::Character("t") | Key::Character("T") => {
+                    if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::TogglePopover(
+                            ui::epub::EpubPopover::Toc,
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Character("s") | Key::Character("S") => {
+                    if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::TogglePopover(
+                            ui::epub::EpubPopover::Settings,
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Character("i") | Key::Character("I") => {
+                    if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::TogglePopover(
+                            ui::epub::EpubPopover::Shortcuts,
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Character("+") | Key::Character("=") => {
+                    if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::IncreaseFontSize))
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Character("-") => {
+                    if let AppView::Epub { .. } = &self.view {
+                        self.update(AppMessage::Epub(EpubMessage::DecreaseFontSize))
                     } else {
                         Task::none()
                     }
@@ -1305,8 +1619,24 @@ impl SolsticeApp {
                 } else {
                     None
                 };
-                if let Some(source_id) = online_source_id {
-                    return self.handle_browse_message(BrowseMessage::MangaSelected(source_id));
+                if let Some(manga_id) = online_source_id {
+                    let provider_id = if series_id < 0 {
+                        self.db
+                            .list_online_history(200)
+                            .ok()
+                            .and_then(|entries| {
+                                entries
+                                    .into_iter()
+                                    .find(|e| e.manga_id == manga_id)
+                                    .map(|e| e.source_id)
+                            })
+                            .unwrap_or_else(|| PRIMARY_SOURCE_ID.to_string())
+                    } else {
+                        self.db
+                            .get_series_provider_id(series_id)
+                            .unwrap_or_else(|_| PRIMARY_SOURCE_ID.to_string())
+                    };
+                    return self.open_remote_manga_detail(&provider_id, manga_id);
                 }
                 if let AppView::Library(ref mut library) = self.view {
                     library
@@ -1412,60 +1742,379 @@ impl SolsticeApp {
     // ========================================================================
     // BROWSE ACTIONS
     // ========================================================================
+    fn resolve_source(&self, source_id: &str) -> Result<Arc<dyn MangaSource>, String> {
+        let id = if source_id.trim().is_empty() {
+            PRIMARY_SOURCE_ID
+        } else {
+            source_id.trim()
+        };
+        let guard = self
+            .source_registry
+            .read()
+            .map_err(|_| "Source registry lock poisoned".to_string())?;
+        guard.resolve_or_err(id).map_err(|e| e.to_string())
+    }
+
+    fn available_source_summaries(&self) -> Vec<types::SourceSummary> {
+        self.source_registry
+            .read()
+            .map(|reg| reg.list_summaries())
+            .unwrap_or_default()
+    }
+
+    fn build_browse_view(&self, for_search: bool) -> BrowseView {
+        let available_sources = self.available_source_summaries();
+        let active_summary = available_sources
+            .iter()
+            .find(|s| s.id == self.active_source_id);
+        let active_name = active_summary
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "MangaDex".to_string());
+        let supports_discovery = active_summary
+            .map(|s| s.capabilities.supports_discovery_shelves)
+            .unwrap_or(true);
+        let viewport_width = (self.window_size.width - ui::shell::SHELL_RAIL_WIDTH).max(320.0);
+        let continue_reading = self.db.list_continue_reading(15).unwrap_or_default();
+        let cached = self.cached_source_browse.get(&self.active_source_id);
+
+        if for_search || !supports_discovery {
+            let filter = types::CatalogFilter {
+                sort: if for_search {
+                    types::CatalogSort::Latest
+                } else {
+                    types::CatalogSort::Popular
+                },
+                origin_lang: types::OriginLangFilter::All,
+                query: None,
+            };
+            let title = if for_search && supports_discovery {
+                "Latest Catalog".to_string()
+            } else {
+                active_name
+            };
+            let (catalog_items, catalog_total, is_loading_more) = if !for_search {
+                if let Some(c) = cached.filter(|c| !c.catalog_items.is_empty()) {
+                    (c.catalog_items.clone(), c.catalog_total, false)
+                } else {
+                    (Vec::new(), 0, true)
+                }
+            } else {
+                (Vec::new(), 0, true)
+            };
+            let offset = catalog_items.len();
+            let has_more = is_loading_more || offset < catalog_total;
+
+            BrowseView {
+                mode: types::BrowseMode::CatalogGrid {
+                    title,
+                    filter,
+                    offset,
+                    has_more,
+                    is_loading_more,
+                },
+                viewport_width,
+                active_source_id: self.active_source_id.clone(),
+                available_sources,
+                continue_reading,
+                catalog_items,
+                catalog_total,
+                cached_covers: self.cached_covers.clone(),
+                is_loading: is_loading_more,
+                ..Default::default()
+            }
+        } else {
+            let shelves = cached.map(|c| c.shelves.clone()).unwrap_or_default();
+            let mut browse = BrowseView {
+                mode: types::BrowseMode::DiscoveryHome,
+                viewport_width,
+                active_source_id: self.active_source_id.clone(),
+                available_sources,
+                continue_reading,
+                shelves: shelves.clone(),
+                cached_covers: self.cached_covers.clone(),
+                ..Default::default()
+            };
+            if shelves.is_empty() {
+                browse.mark_all_shelves_loading();
+            }
+            browse
+        }
+    }
+
+    fn load_active_browse_content(&mut self) -> Task<AppMessage> {
+        let mode_snapshot = if let AppView::Browse(ref browse) = self.view {
+            browse.mode.clone()
+        } else {
+            return Task::none();
+        };
+
+        match mode_snapshot {
+            types::BrowseMode::DiscoveryHome => self.fetch_missing_discovery_shelves(false),
+            types::BrowseMode::CatalogGrid {
+                filter,
+                offset,
+                is_loading_more,
+                ..
+            } => {
+                if is_loading_more && offset == 0 {
+                    self.fetch_catalog_page(filter, 0)
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn open_remote_manga_detail(
+        &mut self,
+        source_id: &str,
+        manga_id: String,
+    ) -> Task<AppMessage> {
+        let cached_cover = if let AppView::Browse(ref browse) = self.view {
+            browse
+                .cached_covers
+                .get(&manga_id)
+                .cloned()
+                .or_else(|| self.cached_covers.get(&manga_id).cloned())
+        } else {
+            self.cached_covers.get(&manga_id).cloned()
+        };
+
+        let source = match self.resolve_source(source_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.shell_state.error_banner = Some(e);
+                return Task::none();
+            }
+        };
+
+        self.active_remote_source_id = source.id().to_string();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let gen = self.load_generation;
+
+        Task::perform(
+            async move {
+                let detail = source
+                    .get_manga_details(&manga_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((detail, cached_cover))
+            },
+            move |result| AppMessage::MangaDetailLoaded {
+                generation: gen,
+                result,
+            },
+        )
+    }
+
     fn handle_browse_message(&mut self, browse_msg: BrowseMessage) -> Task<AppMessage> {
         match browse_msg {
-            BrowseMessage::CategorySelected(cat) => {
+            BrowseMessage::GoDiscoveryHome => {
+                let continue_reading = self.db.list_continue_reading(15).unwrap_or_default();
+                let active_shelves = self
+                    .cached_source_browse
+                    .get(&self.active_source_id)
+                    .map(|c| c.shelves.clone())
+                    .unwrap_or_default();
                 if let AppView::Browse(ref mut browse) = self.view {
-                    let _ = browse.update(BrowseMessage::CategorySelected(cat));
+                    let _ = browse.update(BrowseMessage::GoDiscoveryHome);
+                    browse.continue_reading = continue_reading;
+                    for (section, items) in active_shelves {
+                        browse.shelves.entry(section).or_insert(items);
+                    }
                 }
-
-                let provider = self.source_registry.default_source();
-                Task::perform(
-                    async move {
-                        match cat {
-                            BrowseCategory::Popular => provider.get_popular(1).await.map_err(|e| e.to_string()),
-                            BrowseCategory::Latest => provider.get_latest(1).await.map_err(|e| e.to_string()),
-                        }
-                    },
-                    AppMessage::PopularLoaded,
-                )
+                self.fetch_missing_discovery_shelves(false)
             }
-            BrowseMessage::SearchSubmit => {
-                let query = if let AppView::Browse(ref mut browse) = self.view {
-                    let _ = browse.update(BrowseMessage::SearchSubmit);
-                    browse.search_query.clone()
-                } else {
-                    String::new()
-                };
-
-                let provider = self.source_registry.default_source();
-                Task::perform(
-                    async move {
-                        provider.search(&query, 1).await.map_err(|e| e.to_string())
-                    },
-                    AppMessage::PopularLoaded,
-                )
-            }
-            BrowseMessage::MangaSelected(manga_id) => {
-                let cached_cover = if let AppView::Browse(ref browse) = self.view {
-                    browse.cached_covers.get(&manga_id).cloned()
+            BrowseMessage::RefreshDiscovery => {
+                self.in_flight_covers.clear();
+                let continue_reading = self.db.list_continue_reading(15).unwrap_or_default();
+                let in_catalog = if let AppView::Browse(ref mut browse) = self.view {
+                    let _ = browse.update(BrowseMessage::RefreshDiscovery);
+                    browse.continue_reading = continue_reading;
+                    match &browse.mode {
+                        types::BrowseMode::CatalogGrid { filter, .. } => Some(filter.clone()),
+                        types::BrowseMode::DiscoveryHome => None,
+                    }
                 } else {
                     None
                 };
 
-                self.load_generation = self.load_generation.wrapping_add(1);
-                let gen = self.load_generation;
-                let provider = self.source_registry.default_source();
-                Task::perform(
-                    async move {
-                        let detail = provider.get_manga_details(&manga_id).await.map_err(|e| e.to_string())?;
-                        Ok((detail, cached_cover))
+                if let Some(filter) = in_catalog {
+                    if let Some(entry) = self.cached_source_browse.get_mut(&self.active_source_id) {
+                        entry.catalog_items.clear();
+                        entry.catalog_total = 0;
+                    }
+                    self.fetch_catalog_page(filter, 0)
+                } else {
+                    if let Some(entry) = self.cached_source_browse.get_mut(&self.active_source_id) {
+                        entry.shelves.clear();
+                    }
+                    self.fetch_missing_discovery_shelves(true)
+                }
+            }
+            BrowseMessage::ToggleLatestHot(hot) => {
+                let section = if hot {
+                    types::DiscoverySectionKind::LatestUpdatesHot
+                } else {
+                    types::DiscoverySectionKind::LatestUpdatesNew
+                };
+                let cached = self
+                    .cached_source_browse
+                    .get(&self.active_source_id)
+                    .and_then(|c| c.shelves.get(&section))
+                    .cloned();
+                if let AppView::Browse(ref mut browse) = self.view {
+                    let _ = browse.update(BrowseMessage::ToggleLatestHot(hot));
+                    if let Some(items) = cached {
+                        let _ = browse.update(BrowseMessage::DiscoveryShelfLoaded {
+                            section,
+                            items,
+                        });
+                        return Task::none();
+                    }
+                    browse.loading_shelves.insert(section);
+                }
+                self.fetch_single_discovery_shelf(section)
+            }
+            BrowseMessage::SelectSource(source_id) => {
+                if let Err(e) = self.resolve_source(&source_id) {
+                    self.shell_state.error_banner = Some(e);
+                    if let AppView::Browse(ref mut browse) = self.view {
+                        browse.source_dropdown_open = false;
+                    }
+                    return Task::none();
+                }
+                self.active_source_id = source_id.clone();
+                let _ = self.db.set_setting("active_source_id", &source_id);
+                self.discovery_generation = self.discovery_generation.wrapping_add(1);
+                self.catalog_generation = self.catalog_generation.wrapping_add(1);
+                self.view = AppView::Browse(self.build_browse_view(false));
+                self.load_active_browse_content()
+            }
+            BrowseMessage::OpenManageSources => {
+                self.handle_shell_message(ShellMessage::TabSelected(NavTab::Settings))
+            }
+            BrowseMessage::SelectOriginFilter(origin) => {
+                let catalog_filter = if let AppView::Browse(ref mut browse) = self.view {
+                    let _ = browse.update(BrowseMessage::SelectOriginFilter(origin));
+                    match &browse.mode {
+                        types::BrowseMode::CatalogGrid { filter, .. } => Some(filter.clone()),
+                        types::BrowseMode::DiscoveryHome => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(filter) = catalog_filter {
+                    self.fetch_catalog_page(filter, 0)
+                } else {
+                    self.fetch_missing_discovery_shelves(false)
+                }
+            }
+            BrowseMessage::OpenViewAll { title, filter } => {
+                if let AppView::Browse(ref mut browse) = self.view {
+                    let _ = browse.update(BrowseMessage::OpenViewAll {
+                        title,
+                        filter: filter.clone(),
+                    });
+                }
+                self.fetch_catalog_page(filter, 0)
+            }
+            BrowseMessage::SearchSubmit => {
+                let catalog_filter = if let AppView::Browse(ref mut browse) = self.view {
+                    let _ = browse.update(BrowseMessage::SearchSubmit);
+                    match &browse.mode {
+                        types::BrowseMode::CatalogGrid { filter, .. } => Some(filter.clone()),
+                        types::BrowseMode::DiscoveryHome => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(filter) = catalog_filter {
+                    self.fetch_catalog_page(filter, 0)
+                } else {
+                    self.fetch_missing_discovery_shelves(false)
+                }
+            }
+            BrowseMessage::CatalogScrolled(viewport) => {
+                let should_load = if let AppView::Browse(ref browse) = self.view {
+                    browse.should_auto_load_more(viewport.relative_offset().y)
+                } else {
+                    false
+                };
+                if should_load {
+                    self.handle_browse_message(BrowseMessage::LoadMoreCatalog)
+                } else {
+                    Task::none()
+                }
+            }
+            BrowseMessage::LoadMoreCatalog => {
+                let next_req = if let AppView::Browse(ref mut browse) = self.view {
+                    browse.begin_load_more()
+                } else {
+                    None
+                };
+                if let Some((filter, offset)) = next_req {
+                    self.fetch_catalog_page(filter, offset)
+                } else {
+                    Task::none()
+                }
+            }
+            BrowseMessage::ContinueReadingSelected(item) => {
+                if let Some(series_id) = item.local_series_id {
+                    if let Ok(Some(swc)) = self.db.get_series_by_id(series_id) {
+                        if let Some((idx, ch)) = swc
+                            .chapters
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, c)| c.current_page > 0 || c.is_read)
+                            .or_else(|| swc.chapters.first().map(|c| (0, c)))
+                        {
+                            return self.open_local_chapter(
+                                ch.clone(),
+                                swc.chapters.clone(),
+                                idx,
+                                swc.series.title.clone(),
+                                None,
+                            );
+                        }
+                    }
+                    self.shell_state.current_tab = NavTab::Library;
+                    let mut library = Library::new(Some(self.db.clone()));
+                    library.window_size = self.window_size;
+                    library.active_series_detail = Some(series_id);
+                    self.view = AppView::Library(library);
+                    return Task::none();
+                }
+                if let Some(manga_id) = item.remote_manga_id {
+                    let src_id = if item.source_id.trim().is_empty() {
+                        PRIMARY_SOURCE_ID.to_string()
+                    } else {
+                        item.source_id
+                    };
+                    return self.open_remote_manga_detail(&src_id, manga_id);
+                }
+                Task::none()
+            }
+            BrowseMessage::CategorySelected(cat) => {
+                let filter = types::CatalogFilter {
+                    sort: match cat {
+                        BrowseCategory::Popular => types::CatalogSort::Popular,
+                        BrowseCategory::Latest => types::CatalogSort::Latest,
                     },
-                    move |result| AppMessage::MangaDetailLoaded {
-                        generation: gen,
-                        result,
-                    },
-                )
+                    origin_lang: types::OriginLangFilter::All,
+                    query: None,
+                };
+                let title = match cat {
+                    BrowseCategory::Popular => "Most Popular".to_string(),
+                    BrowseCategory::Latest => "Latest Updates".to_string(),
+                };
+                self.handle_browse_message(BrowseMessage::OpenViewAll { title, filter })
+            }
+            BrowseMessage::MangaSelected(manga_id) => {
+                let src_id = self.active_source_id.clone();
+                self.open_remote_manga_detail(&src_id, manga_id)
             }
             other => {
                 if let AppView::Browse(ref mut browse) = self.view {
@@ -1475,6 +2124,171 @@ impl SolsticeApp {
                 }
             }
         }
+    }
+
+    fn queue_cover_downloads(&mut self, source_id: &str, items: &[MangaItem]) -> Task<AppMessage> {
+        let headers = self
+            .source_registry
+            .read()
+            .ok()
+            .and_then(|reg| reg.get(source_id).map(|s| s.image_headers()))
+            .unwrap_or_default();
+
+        let client = self.cover_http_client.clone();
+        let semaphore = self.cover_semaphore.clone();
+        let mut cover_tasks = Vec::new();
+        let covers_dir = self.covers_dir.clone();
+        for item in items {
+            if item.cover_url.is_empty()
+                || self.cached_covers.contains_key(&item.id)
+                || !self.in_flight_covers.insert(item.id.clone())
+            {
+                continue;
+            }
+            let c = client.clone();
+            let sem = semaphore.clone();
+            let h = headers.clone();
+            let disk_key = if source_id == PRIMARY_SOURCE_ID {
+                item.id.clone()
+            } else {
+                format!("{source_id}_{}", item.id)
+            };
+            let m_id_msg = item.id.clone();
+            let m_id_skip = item.id.clone();
+            let c_url = item.cover_url.clone();
+            let c_dir = covers_dir.clone();
+            cover_tasks.push(Task::perform(
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    download_image_to_cache(&c, &disk_key, &c_url, &h, &c_dir).await
+                },
+                move |res| match res {
+                    Ok(path) => AppMessage::CoverCached {
+                        manga_id: m_id_msg.clone(),
+                        path,
+                    },
+                    Err(_) => AppMessage::CoverCacheSkipped(m_id_skip.clone()),
+                },
+            ));
+        }
+        Task::batch(cover_tasks)
+    }
+
+    fn fetch_missing_discovery_shelves(&mut self, force_refresh: bool) -> Task<AppMessage> {
+        if force_refresh {
+            self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        }
+        let active_latest = if let AppView::Browse(ref browse) = self.view {
+            browse.active_latest_section()
+        } else {
+            types::DiscoverySectionKind::LatestUpdatesHot
+        };
+
+        let sections = [
+            types::DiscoverySectionKind::MostFollowsNew,
+            active_latest,
+            types::DiscoverySectionKind::MostPopular,
+            types::DiscoverySectionKind::ManhwaSpotlight,
+            types::DiscoverySectionKind::TopRated,
+        ];
+
+        let mut tasks = Vec::new();
+        for section in sections {
+            let has_cached = self
+                .cached_source_browse
+                .get(&self.active_source_id)
+                .is_some_and(|c| c.shelves.contains_key(&section));
+            if force_refresh || !has_cached {
+                if let AppView::Browse(ref mut browse) = self.view {
+                    browse.loading_shelves.insert(section);
+                }
+                tasks.push(self.fetch_single_discovery_shelf(section));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn fetch_single_discovery_shelf(
+        &self,
+        section: types::DiscoverySectionKind,
+    ) -> Task<AppMessage> {
+        let gen = self.discovery_generation;
+        let source_id = self.active_source_id.clone();
+        let source_id_async = source_id.clone();
+        let mangadex = self.mangadex.clone();
+        let resolved = self.resolve_source(&source_id);
+        Task::perform(
+            async move {
+                if source_id_async == PRIMARY_SOURCE_ID {
+                    let res = match section {
+                        types::DiscoverySectionKind::MostFollowsNew => {
+                            mangadex.fetch_most_follows_new(15, 0).await
+                        }
+                        types::DiscoverySectionKind::MostPopular => {
+                            mangadex.fetch_most_popular(15, 0).await
+                        }
+                        types::DiscoverySectionKind::LatestUpdatesHot => {
+                            mangadex.fetch_latest_updates(true, 15, 0).await
+                        }
+                        types::DiscoverySectionKind::LatestUpdatesNew => {
+                            mangadex.fetch_latest_updates(false, 15, 0).await
+                        }
+                        types::DiscoverySectionKind::TopRated => {
+                            mangadex.fetch_top_rated(15, 0).await
+                        }
+                        types::DiscoverySectionKind::ManhwaSpotlight => {
+                            mangadex.fetch_manhwa_spotlight(15, 0).await
+                        }
+                        types::DiscoverySectionKind::ContinueReading => Ok((Vec::new(), 0)),
+                    };
+                    res.map(|(items, _total)| items).map_err(|e| e.to_string())
+                } else {
+                    let source = resolved?;
+                    source
+                        .fetch_discovery(section, 15)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            },
+            move |result| AppMessage::DiscoveryShelfLoaded {
+                generation: gen,
+                source_id: source_id.clone(),
+                section,
+                result,
+            },
+        )
+    }
+
+    fn fetch_catalog_page(&mut self, filter: types::CatalogFilter, offset: usize) -> Task<AppMessage> {
+        if offset == 0 {
+            self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        }
+        let gen = self.catalog_generation;
+        let source_id = self.active_source_id.clone();
+        let source_id_async = source_id.clone();
+        let mangadex = self.mangadex.clone();
+        let resolved = self.resolve_source(&source_id);
+        Task::perform(
+            async move {
+                if source_id_async == PRIMARY_SOURCE_ID {
+                    mangadex
+                        .fetch_catalog(&filter, 24, offset)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    let source = resolved?;
+                    MangaSource::fetch_catalog(&*source, &filter, 24, offset)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            },
+            move |result| AppMessage::CatalogPageLoaded {
+                generation: gen,
+                source_id: source_id.clone(),
+                offset,
+                result,
+            },
+        )
     }
 
     // ========================================================================
@@ -1488,14 +2302,36 @@ impl SolsticeApp {
             DetailMessage::ToggleLibrary => {
                 if let AppView::Detail(ref mut detail_view) = self.view {
                     let target_state = !detail_view.in_library;
+                    let remote_manga_id = detail_view.detail.item.id.clone();
+                    let remote_source_id = if !detail_view.detail.item.source.trim().is_empty() {
+                        detail_view.detail.item.source.clone()
+                    } else {
+                        self.active_remote_source_id.clone()
+                    };
                     match self.db.set_series_in_library(
-                        &detail_view.detail.item.id,
+                        &remote_manga_id,
                         &detail_view.detail.item.title,
                         detail_view.cached_cover.as_deref(),
                         target_state,
                     ) {
                         Ok(actual) => {
                             detail_view.set_in_library(actual);
+                            if actual {
+                                if let Ok(series_list) = self.db.list_series(None) {
+                                    if let Some(sid) = series_list
+                                        .into_iter()
+                                        .find(|s| {
+                                            s.series.source_id.as_deref()
+                                                == Some(remote_manga_id.as_str())
+                                        })
+                                        .and_then(|s| s.series.id)
+                                    {
+                                        let _ = self
+                                            .db
+                                            .set_series_provider_id(sid, &remote_source_id);
+                                    }
+                                }
+                            }
                             self.refresh_favorites_count();
                         }
                         Err(e) => {
@@ -1508,11 +2344,20 @@ impl SolsticeApp {
             }
             DetailMessage::DownloadChapter(ref ch) => {
                 if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                    open_url_in_browser(url);
-                    self.shell_state.error_banner = Some(format!(
-                        "Chapter {} is externally hosted ({}) and cannot be downloaded from MangaDex — opened in your browser.",
-                        ch.chapter_number, url
-                    ));
+                    match open_url_in_browser(url) {
+                        Ok(()) => {
+                            self.shell_state.error_banner = Some(format!(
+                                "Chapter {} is externally hosted ({}) and cannot be downloaded from MangaDex — opened in your browser.",
+                                ch.chapter_number, url
+                            ));
+                        }
+                        Err(err) => {
+                            self.shell_state.error_banner = Some(format!(
+                                "Chapter {} is externally hosted, but the link could not be opened: {}",
+                                ch.chapter_number, err
+                            ));
+                        }
+                    }
                     return Task::none();
                 }
                 let (manga_id, manga_title) = if let AppView::Detail(ref detail_view) = self.view {
@@ -1521,53 +2366,85 @@ impl SolsticeApp {
                     return Task::none();
                 };
 
-                let provider = self.source_registry.default_source();
-                if let Err(e) = self.downloader.enqueue(&manga_id, &manga_title, ch, provider) {
-                    self.shell_state.error_banner = Some(format!("Failed to enqueue download: {}", e));
+                let src_id = if !ch.source_id.trim().is_empty() {
+                    ch.source_id.clone()
+                } else {
+                    self.active_remote_source_id.clone()
+                };
+                match self.resolve_source(&src_id) {
+                    Ok(provider) => {
+                        if let Err(e) = self.downloader.enqueue(&manga_id, &manga_title, ch, provider) {
+                            self.shell_state.error_banner = Some(format!("Failed to enqueue download: {}", e));
+                        }
+                    }
+                    Err(e) => {
+                        self.shell_state.error_banner = Some(e);
+                    }
                 }
                 self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             DetailMessage::DownloadSelected => {
+                let mut to_enqueue = Vec::new();
+                let mut skipped_external = 0usize;
                 if let AppView::Detail(ref detail_view) = self.view {
                     let manga_id = detail_view.detail.item.id.clone();
                     let manga_title = detail_view.detail.item.title.clone();
-                    let provider = self.source_registry.default_source();
-                    let mut skipped_external = 0usize;
-
                     for ch in &detail_view.detail.chapters {
                         if detail_view.selected_chapters.contains(&ch.id) {
                             if ch.external_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
                                 skipped_external += 1;
                                 continue;
                             }
-                            if let Err(e) = self
-                                .downloader
-                                .enqueue(&manga_id, &manga_title, ch, provider.clone())
-                            {
+                            to_enqueue.push((manga_id.clone(), manga_title.clone(), ch.clone()));
+                        }
+                    }
+                }
+                for (manga_id, manga_title, ch) in to_enqueue {
+                    let src_id = if !ch.source_id.trim().is_empty() {
+                        ch.source_id.clone()
+                    } else {
+                        self.active_remote_source_id.clone()
+                    };
+                    match self.resolve_source(&src_id) {
+                        Ok(provider) => {
+                            if let Err(e) = self.downloader.enqueue(&manga_id, &manga_title, &ch, provider) {
                                 self.shell_state.error_banner =
                                     Some(format!("Failed to enqueue download: {}", e));
                                 break;
                             }
                         }
+                        Err(e) => {
+                            self.shell_state.error_banner = Some(e);
+                            break;
+                        }
                     }
-                    if skipped_external > 0 && self.shell_state.error_banner.is_none() {
-                        self.shell_state.error_banner = Some(format!(
-                            "Skipped {} externally hosted chapter(s) that must be read on the official publisher site.",
-                            skipped_external
-                        ));
-                    }
-                    self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 }
+                if skipped_external > 0 && self.shell_state.error_banner.is_none() {
+                    self.shell_state.error_banner = Some(format!(
+                        "Skipped {} externally hosted chapter(s) that must be read on the official publisher site.",
+                        skipped_external
+                    ));
+                }
+                self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             DetailMessage::ReadChapter(ch) => {
                 if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                    open_url_in_browser(url);
-                    self.shell_state.error_banner = Some(format!(
-                        "Chapter {} is hosted externally ({}) — opened in your default browser.",
-                        ch.chapter_number, url
-                    ));
+                    match open_url_in_browser(url) {
+                        Ok(()) => {
+                            self.shell_state.error_banner = Some(format!(
+                                "Chapter {} is hosted externally ({}) — opened in your default browser.",
+                                ch.chapter_number, url
+                            ));
+                        }
+                        Err(err) => {
+                            self.shell_state.error_banner = Some(format!(
+                                "Chapter {} is hosted externally, but the link could not be opened: {}",
+                                ch.chapter_number, err
+                            ));
+                        }
+                    }
                     return Task::none();
                 }
                 if let AppView::Detail(ref detail_view) = self.view {
@@ -1608,6 +2485,7 @@ impl SolsticeApp {
                 if let AppView::Downloads(ref mut view) = self.view {
                     let _ = view.update(dl_msg);
                 }
+                self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             DownloadsMessage::ResumeTask(ref id) => {
@@ -1615,6 +2493,7 @@ impl SolsticeApp {
                 if let AppView::Downloads(ref mut view) = self.view {
                     let _ = view.update(dl_msg);
                 }
+                self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             DownloadsMessage::CancelTask(ref id) => {
@@ -1622,6 +2501,7 @@ impl SolsticeApp {
                 if let AppView::Downloads(ref mut view) = self.view {
                     let _ = view.update(dl_msg);
                 }
+                self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             DownloadsMessage::ClearCompleted => {
@@ -1629,6 +2509,7 @@ impl SolsticeApp {
                 if let AppView::Downloads(ref mut view) = self.view {
                     let _ = view.update(dl_msg);
                 }
+                self.shell_state.downloads_count = self.downloader.active_downloads_count();
                 Task::none()
             }
             other => {
@@ -1651,7 +2532,11 @@ impl SolsticeApp {
                     Ok(Some(series_with_chapters)) => {
                         if series_with_chapters.chapters.is_empty() {
                             if let Some(source_id) = series_with_chapters.series.source_id {
-                                return self.handle_browse_message(BrowseMessage::MangaSelected(source_id));
+                                let provider_id = self
+                                    .db
+                                    .get_series_provider_id(series_id)
+                                    .unwrap_or_else(|_| PRIMARY_SOURCE_ID.to_string());
+                                return self.open_remote_manga_detail(&provider_id, source_id);
                             }
                         }
                     }
@@ -1781,12 +2666,132 @@ impl SolsticeApp {
                 }
                 Task::none()
             }
+            SettingsMessage::TestFormSource => {
+                let built = if let AppView::Settings(ref mut view) = self.view {
+                    let res = view.source_form.build_config(&view.custom_sources);
+                    let _ = view.update(SettingsMessage::TestFormSource);
+                    Some(res)
+                } else {
+                    None
+                };
+                if let Some(Ok(cfg)) = built {
+                    return Task::perform(
+                        async move {
+                            let src = build_source_from_config(&cfg).map_err(|e| e.to_string())?;
+                            src.test_connection().await.map_err(|e| e.to_string())
+                        },
+                        |result| AppMessage::SourceTestFinished {
+                            source_id: None,
+                            result,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            SettingsMessage::TestSavedSource(ref id) => {
+                let target_id = id.clone();
+                if let AppView::Settings(ref mut view) = self.view {
+                    let _ = view.update(set_msg.clone());
+                }
+                let cfg_opt = self
+                    .db
+                    .list_custom_sources()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|s| s.id == target_id));
+                match cfg_opt {
+                    Some(cfg) => Task::perform(
+                        async move {
+                            let src = build_source_from_config(&cfg).map_err(|e| e.to_string())?;
+                            src.test_connection().await.map_err(|e| e.to_string())
+                        },
+                        move |result| AppMessage::SourceTestFinished {
+                            source_id: Some(target_id.clone()),
+                            result,
+                        },
+                    ),
+                    None => Task::done(AppMessage::SourceTestFinished {
+                        source_id: Some(target_id),
+                        result: Err("Custom source not found in database".to_string()),
+                    }),
+                }
+            }
+            SettingsMessage::SaveFormSource => {
+                let built = if let AppView::Settings(ref mut view) = self.view {
+                    let res = view.source_form.build_config(&view.custom_sources);
+                    let _ = view.update(SettingsMessage::SaveFormSource);
+                    Some(res)
+                } else {
+                    None
+                };
+                if let Some(Ok(cfg)) = built {
+                    if let Err(e) = self.db.upsert_custom_source(&cfg) {
+                        self.shell_state.error_banner =
+                            Some(format!("Failed to save custom source: {e}"));
+                    } else {
+                        self.cached_source_browse.remove(&cfg.id);
+                        self.reload_sources_from_db();
+                        if let AppView::Settings(ref mut view) = self.view {
+                            view.custom_sources = self.db.list_custom_sources().unwrap_or_default();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            SettingsMessage::ToggleCustomSourceEnabled { ref id, enabled } => {
+                let src_id = id.clone();
+                if let AppView::Settings(ref mut view) = self.view {
+                    let _ = view.update(set_msg);
+                }
+                if let Err(e) = self.db.set_custom_source_enabled(&src_id, enabled) {
+                    self.shell_state.error_banner =
+                        Some(format!("Failed to update source state: {e}"));
+                } else {
+                    self.reload_sources_from_db();
+                    if !enabled && self.active_source_id == src_id {
+                        self.active_source_id = PRIMARY_SOURCE_ID.to_string();
+                        let _ = self
+                            .db
+                            .set_setting("active_source_id", &self.active_source_id);
+                    }
+                }
+                Task::none()
+            }
+            SettingsMessage::DeleteCustomSource(ref id) => {
+                let src_id = id.clone();
+                if let AppView::Settings(ref mut view) = self.view {
+                    let _ = view.update(set_msg);
+                }
+                if let Err(e) = self.db.delete_custom_source(&src_id) {
+                    self.shell_state.error_banner =
+                        Some(format!("Failed to delete custom source: {e}"));
+                } else {
+                    self.cached_source_browse.remove(&src_id);
+                    self.reload_sources_from_db();
+                    if self.active_source_id == src_id {
+                        self.active_source_id = PRIMARY_SOURCE_ID.to_string();
+                        let _ = self
+                            .db
+                            .set_setting("active_source_id", &self.active_source_id);
+                    }
+                }
+                Task::none()
+            }
             other => {
                 if let AppView::Settings(ref mut view) = self.view {
                     view.update(other).map(AppMessage::Settings)
                 } else {
                     Task::none()
                 }
+            }
+        }
+    }
+
+    fn reload_sources_from_db(&mut self) {
+        let custom_sources = self.db.list_custom_sources().unwrap_or_default();
+        if let Ok(mut reg) = self.source_registry.write() {
+            let errs = reg.reload_custom_sources(&custom_sources);
+            if !errs.is_empty() {
+                self.shell_state.error_banner = Some(errs.join(" | "));
             }
         }
     }
@@ -1811,6 +2816,35 @@ impl SolsticeApp {
         }
 
         match book.format {
+            BookFormat::Cbz | BookFormat::Epub if container.is_image_based() => {
+                let total_pages = container.page_count();
+                let initial_page = book.last_page.min(total_pages.saturating_sub(1));
+                let pipeline = PagePipeline::new(container.clone());
+                let mut reader = MangaReader::new(book_id, total_pages, initial_page)
+                    .with_settings(self.reading_direction, self.invert_arrow_keys);
+                reader.apply_reader_preferences(
+                    self.reader_layout,
+                    self.reader_fit_mode,
+                    self.long_strip_padding,
+                    self.auto_crop_margins,
+                );
+                reader.is_fullscreen = self.fullscreen;
+                if let Some(p) = prefs {
+                    apply_reader_prefs(&mut reader, p);
+                }
+
+                self.view = AppView::Manga {
+                    reader,
+                    container,
+                    pipeline,
+                    book_id,
+                    total_pages,
+                };
+
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                Task::batch([load_task, scroll_task])
+            }
             BookFormat::Cbz => {
                 let total_pages = container.page_count();
                 let initial_page = book.last_page.min(total_pages.saturating_sub(1));
@@ -1836,13 +2870,16 @@ impl SolsticeApp {
                     total_pages,
                 };
 
-                self.ensure_pages_loaded()
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                Task::batch([load_task, scroll_task])
             }
             BookFormat::Epub => {
                 let total_spines = container.page_count();
                 let initial_spine = book.last_page.min(total_spines.saturating_sub(1));
                 let toc = container.toc();
-                let reader = EpubReader::new(book_id, total_spines, initial_spine, toc);
+                let mut reader = EpubReader::new(book_id, total_spines, initial_spine, toc);
+                reader.is_fullscreen = self.fullscreen;
 
                 self.view = AppView::Epub {
                     reader,
@@ -1895,17 +2932,31 @@ impl SolsticeApp {
         }
         let ch = all_chapters[target_index].clone();
         if let Some(url) = ch.external_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-            open_url_in_browser(url);
             self.pending_reader_prefs = None;
-            self.shell_state.error_banner = Some(format!(
-                "Chapter {} is hosted externally ({}) — opened in your default browser.",
-                ch.chapter_number, url
-            ));
+            match open_url_in_browser(url) {
+                Ok(()) => {
+                    self.shell_state.error_banner = Some(format!(
+                        "Chapter {} is hosted externally ({}) — opened in your default browser.",
+                        ch.chapter_number, url
+                    ));
+                }
+                Err(err) => {
+                    self.shell_state.error_banner = Some(format!(
+                        "Chapter {} is hosted externally, but the link could not be opened: {}",
+                        ch.chapter_number, err
+                    ));
+                }
+            }
             return Task::none();
         }
 
         let chapter_id = ch.id.clone();
         let chapter_number = ch.chapter_number.clone();
+        let src_id = if !ch.source_id.trim().is_empty() {
+            ch.source_id.clone()
+        } else {
+            self.active_remote_source_id.clone()
+        };
 
         // Promote matching pre-fetched next-chapter staging cache immediately if available
         if let Some(staged) = self.next_chapter_staging.take() {
@@ -1913,6 +2964,7 @@ impl SolsticeApp {
                 let prefs = self.pending_reader_prefs.take();
                 self.release_active_reader_handles();
                 self.active_remote_cover_url = cover_url.clone();
+                self.active_remote_source_id = src_id.clone();
 
                 let total_pages = staged.container.page_count();
                 let start_page = if let Some(p) = initial_page {
@@ -1933,6 +2985,7 @@ impl SolsticeApp {
 
                 let _ = self.db.upsert_online_history(&db::OnlineHistoryEntry {
                     id: 0,
+                    source_id: src_id,
                     manga_id: manga_id.clone(),
                     manga_title: manga_title.clone(),
                     cover_url,
@@ -1981,22 +3034,34 @@ impl SolsticeApp {
                     total_pages,
                 };
 
-                return self.ensure_pages_loaded();
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                return Task::batch([load_task, scroll_task]);
             }
         }
+
+        let source = match self.resolve_source(&src_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.pending_reader_prefs = None;
+                self.shell_state.error_banner = Some(e);
+                return Task::none();
+            }
+        };
 
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
 
         Task::perform(
             async move {
-                formats::RemoteChapterContainer::open(&chapter_id, false)
+                formats::RemoteChapterContainer::open_from_source(source, &chapter_id)
                     .await
                     .map_err(|e| e.to_string())
             },
             move |res| match res {
                 Ok(container) => AppMessage::RemoteChapterOpened {
                     generation: gen,
+                    source_id: src_id.clone(),
                     manga_id: manga_id.clone(),
                     manga_title: manga_title.clone(),
                     cover_url: cover_url.clone(),
@@ -2066,7 +3131,9 @@ impl SolsticeApp {
                     total_pages,
                 };
 
-                return self.ensure_pages_loaded();
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                return Task::batch([load_task, scroll_task]);
             }
         }
 
@@ -2117,6 +3184,95 @@ impl SolsticeApp {
             MangaMessage::ToggleFullscreen => {
                 self.update(AppMessage::ToggleFullscreen)
             }
+            MangaMessage::JumpToChapter(target_idx) => {
+                enum JumpTarget {
+                    Remote {
+                        manga_id: String,
+                        manga_title: String,
+                        all_chapters: Vec<types::ChapterItem>,
+                        target_index: usize,
+                    },
+                    Local {
+                        chapter: db::DbChapter,
+                        all_chapters: Vec<db::DbChapter>,
+                        chapter_index: usize,
+                        series_title: String,
+                    },
+                }
+
+                let captured = if let AppView::Manga { reader, .. } = &mut self.view {
+                    reader.active_popover = None;
+                    let prefs = capture_reader_prefs(reader);
+                    if let Some(ref info) = reader.chapter_info {
+                        if target_idx < info.all_chapters.len() && target_idx != info.chapter_index {
+                            Some((
+                                prefs,
+                                JumpTarget::Remote {
+                                    manga_id: info.manga_id.clone(),
+                                    manga_title: info.manga_title.clone(),
+                                    all_chapters: info.all_chapters.clone(),
+                                    target_index: target_idx,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else if let Some(ref local) = reader.local_chapter_info {
+                        if target_idx < local.all_chapters.len() && target_idx != local.chapter_index {
+                            Some((
+                                prefs,
+                                JumpTarget::Local {
+                                    chapter: local.all_chapters[target_idx].clone(),
+                                    all_chapters: local.all_chapters.clone(),
+                                    chapter_index: target_idx,
+                                    series_title: local.series_title.clone(),
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((prefs, target)) = captured {
+                    self.persist_active_manga_progress();
+                    self.pending_reader_prefs = Some(prefs);
+                    let cover_url = self.active_remote_cover_url.clone();
+                    match target {
+                        JumpTarget::Remote {
+                            manga_id,
+                            manga_title,
+                            all_chapters,
+                            target_index,
+                        } => self.stream_remote_chapter(
+                            manga_id,
+                            manga_title,
+                            cover_url,
+                            all_chapters,
+                            target_index,
+                            Some(0),
+                        ),
+                        JumpTarget::Local {
+                            chapter,
+                            all_chapters,
+                            chapter_index,
+                            series_title,
+                        } => self.open_local_chapter(
+                            chapter,
+                            all_chapters,
+                            chapter_index,
+                            series_title,
+                            Some(0),
+                        ),
+                    }
+                } else {
+                    Task::none()
+                }
+            }
             MangaMessage::NextChapter => {
                 enum NextTarget {
                     Remote {
@@ -2133,20 +3289,26 @@ impl SolsticeApp {
                     },
                 }
 
+                let mut only_external_remaining = false;
                 let captured = if let AppView::Manga { reader, .. } = &self.view {
                     let prefs = capture_reader_prefs(reader);
                     if let Some(ref info) = reader.chapter_info {
-                        if info.chapter_index + 1 < info.all_chapters.len() {
+                        if let Some(next_idx) =
+                            find_next_readable_chapter_index(&info.all_chapters, info.chapter_index)
+                        {
                             Some((
                                 prefs,
                                 NextTarget::Remote {
                                     manga_id: info.manga_id.clone(),
                                     manga_title: info.manga_title.clone(),
                                     all_chapters: info.all_chapters.clone(),
-                                    target_index: info.chapter_index + 1,
+                                    target_index: next_idx,
                                 },
                             ))
                         } else {
+                            if info.chapter_index + 1 < info.all_chapters.len() {
+                                only_external_remaining = true;
+                            }
                             None
                         }
                     } else if let Some(ref local) = reader.local_chapter_info {
@@ -2202,6 +3364,12 @@ impl SolsticeApp {
                         ),
                     }
                 } else {
+                    if only_external_remaining {
+                        self.shell_state.error_banner = Some(
+                            "No more readable chapters ahead — remaining chapters are hosted externally."
+                                .to_string(),
+                        );
+                    }
                     Task::none()
                 }
             }
@@ -2221,20 +3389,26 @@ impl SolsticeApp {
                     },
                 }
 
+                let mut only_external_remaining = false;
                 let captured = if let AppView::Manga { reader, .. } = &self.view {
                     let prefs = capture_reader_prefs(reader);
                     if let Some(ref info) = reader.chapter_info {
-                        if info.chapter_index > 0 {
+                        if let Some(prev_idx) =
+                            find_prev_readable_chapter_index(&info.all_chapters, info.chapter_index)
+                        {
                             Some((
                                 prefs,
                                 PrevTarget::Remote {
                                     manga_id: info.manga_id.clone(),
                                     manga_title: info.manga_title.clone(),
                                     all_chapters: info.all_chapters.clone(),
-                                    target_index: info.chapter_index - 1,
+                                    target_index: prev_idx,
                                 },
                             ))
                         } else {
+                            if info.chapter_index > 0 {
+                                only_external_remaining = true;
+                            }
                             None
                         }
                     } else if let Some(ref local) = reader.local_chapter_info {
@@ -2290,6 +3464,12 @@ impl SolsticeApp {
                         ),
                     }
                 } else {
+                    if only_external_remaining {
+                        self.shell_state.error_banner = Some(
+                            "No earlier readable chapters — previous chapters are hosted externally."
+                                .to_string(),
+                        );
+                    }
                     Task::none()
                 }
             }
@@ -2306,8 +3486,9 @@ impl SolsticeApp {
                 } else {
                     return Task::none();
                 }
+                let scroll_task = self.sync_long_strip_scroll();
                 self.persist_active_manga_progress();
-                self.ensure_pages_loaded()
+                Task::batch([self.ensure_pages_loaded(), scroll_task])
             }
             MangaMessage::PrevPage => {
                 let should_prev_chapter = matches!(
@@ -2322,8 +3503,28 @@ impl SolsticeApp {
                 } else {
                     return Task::none();
                 }
+                let scroll_task = self.sync_long_strip_scroll();
                 self.persist_active_manga_progress();
-                self.ensure_pages_loaded()
+                Task::batch([self.ensure_pages_loaded(), scroll_task])
+            }
+            MangaMessage::RetryPage(page_index) => {
+                if let AppView::Manga { reader, .. } = &mut self.view {
+                    let auto_crop = reader.auto_crop_margins;
+                    let _ = reader.update(MangaMessage::RetryPage(page_index));
+                    release_inflight_page(&mut self.in_flight_pages, (page_index, auto_crop));
+                    self.ensure_pages_loaded()
+                } else {
+                    Task::none()
+                }
+            }
+            MangaMessage::ToggleOsd
+            | MangaMessage::TogglePopover(_)
+            | MangaMessage::ClosePopover
+            | MangaMessage::PageFailed { .. } => {
+                if let AppView::Manga { reader, .. } = &mut self.view {
+                    let _ = reader.update(manga_msg);
+                }
+                Task::none()
             }
             _ => {
                 let is_crop_toggle = matches!(manga_msg, MangaMessage::ToggleAutoCropMargins);
@@ -2371,14 +3572,36 @@ impl SolsticeApp {
                 }
 
                 if is_crop_toggle {
+                    self.in_flight_pages.clear();
                     self.next_chapter_staging = None;
                     self.next_chapter_prefetch_inflight = None;
                 }
 
                 self.persist_active_manga_progress();
-                self.ensure_pages_loaded()
+                let load_task = self.ensure_pages_loaded();
+                let scroll_task = self.sync_long_strip_scroll();
+                Task::batch([load_task, scroll_task])
             }
         }
+    }
+
+    fn sync_long_strip_scroll(&mut self) -> Task<AppMessage> {
+        let mut tasks = Vec::new();
+        if let AppView::Manga { reader, .. } = &mut self.view {
+            if let Some(rel_y) = reader.take_pending_scroll_restore() {
+                tasks.push(iced::widget::scrollable::snap_to(
+                    ui::manga::long_strip_scrollable_id(),
+                    iced::widget::scrollable::RelativeOffset { x: 0.0, y: rel_y },
+                ));
+            }
+            if let Some(delta_y) = reader.take_pending_scroll_delta_y() {
+                tasks.push(iced::widget::scrollable::scroll_by(
+                    ui::manga::long_strip_scrollable_id(),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: delta_y },
+                ));
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn ensure_pages_loaded(&mut self) -> Task<AppMessage> {
@@ -2392,9 +3615,7 @@ impl SolsticeApp {
             ..
         } = &mut self.view
         {
-            let current = reader.current_page;
             let auto_crop = reader.auto_crop_margins;
-            pipeline.request_window_prefetch_with_crop(current, auto_crop);
 
             let needed = reader.pages_to_display();
             for idx in needed {
@@ -2404,7 +3625,7 @@ impl SolsticeApp {
                 if !has_matching {
                     if let Some(cached) = pipeline.get_cached_page_with_crop(idx, auto_crop) {
                         let _ = reader.update(MangaMessage::PageLoaded(cached));
-                    } else {
+                    } else if claim_inflight_page(&mut self.in_flight_pages, (idx, auto_crop)) {
                         all_visible_loaded = false;
                         let pipe = pipeline.clone();
                         tasks.push(Task::perform(
@@ -2414,13 +3635,20 @@ impl SolsticeApp {
                                     generation: gen,
                                     page: data,
                                 },
-                                Err(e) => AppMessage::OperationFailed(format!(
-                                    "Failed to load page {}: {}",
-                                    idx + 1,
-                                    e
-                                )),
+                                Err(e) => AppMessage::PageLoadFailed {
+                                    generation: gen,
+                                    page_index: idx,
+                                    auto_crop,
+                                    error: Some(format!(
+                                        "Failed to load page {}: {}",
+                                        idx + 1,
+                                        e
+                                    )),
+                                },
                             },
                         ));
+                    } else {
+                        all_visible_loaded = false;
                     }
                 }
             }
@@ -2440,6 +3668,7 @@ impl SolsticeApp {
     /// Asynchronously pre-fetch and pre-decode the next 2-3 pages without blocking the active page,
     /// and stage the first 2-3 pages of the next chapter when near the end.
     fn schedule_background_prefetch(&mut self) -> Task<AppMessage> {
+        const MAX_CONCURRENT_PREFETCH: usize = 2;
         let gen = self.load_generation;
         let mut tasks = Vec::new();
 
@@ -2450,9 +3679,19 @@ impl SolsticeApp {
         } = &mut self.view
         {
             let auto_crop = reader.auto_crop_margins;
+            let visible: std::collections::HashSet<usize> =
+                reader.pages_to_display().into_iter().collect();
+            let mut in_flight_bg = self
+                .in_flight_pages
+                .iter()
+                .filter(|&&(idx, crop)| crop == auto_crop && !visible.contains(&idx))
+                .count();
             let prefetch_indices = reader.prefetch_page_indices();
 
             for idx in prefetch_indices {
+                if reader.failed_pages.contains_key(&idx) {
+                    continue;
+                }
                 let has_matching = reader
                     .page_data_for(idx)
                     .is_some_and(|p| p.auto_cropped == auto_crop);
@@ -2462,17 +3701,28 @@ impl SolsticeApp {
                 if let Some(cached) = pipeline.get_cached_page_with_crop(idx, auto_crop) {
                     let _ = reader.update(MangaMessage::PageLoaded(cached));
                 } else {
-                    let pipe = pipeline.clone();
-                    tasks.push(Task::perform(
-                        async move { pipe.load_page_with_crop(idx, auto_crop).await },
-                        move |res| match res {
-                            Ok(data) => AppMessage::PageDataLoaded {
-                                generation: gen,
-                                page: data,
+                    if in_flight_bg >= MAX_CONCURRENT_PREFETCH {
+                        break;
+                    }
+                    if claim_inflight_page(&mut self.in_flight_pages, (idx, auto_crop)) {
+                        in_flight_bg += 1;
+                        let pipe = pipeline.clone();
+                        tasks.push(Task::perform(
+                            async move { pipe.load_page_with_crop(idx, auto_crop).await },
+                            move |res| match res {
+                                Ok(data) => AppMessage::PageDataLoaded {
+                                    generation: gen,
+                                    page: data,
+                                },
+                                Err(_) => AppMessage::PageLoadFailed {
+                                    generation: gen,
+                                    page_index: idx,
+                                    auto_crop,
+                                    error: None,
+                                },
                             },
-                            Err(_) => AppMessage::NextChapterPrefetchFailed,
-                        },
-                    ));
+                        ));
+                    }
                 }
             }
         }
@@ -2482,19 +3732,22 @@ impl SolsticeApp {
     }
 
     /// When within the last 2-3 pages of the current chapter, silently pre-fetch and pre-decode
-    /// the first 2-3 pages of the next chapter into the bounded staging cache.
+    /// the first 2-3 pages of the next readable chapter into the bounded staging cache.
     fn maybe_stage_next_chapter(&mut self) -> Task<AppMessage> {
         let gen = self.load_generation;
         let (is_near_end, auto_crop, remote_next, local_next) =
             if let AppView::Manga { reader, .. } = &self.view {
                 let remote_next = reader.chapter_info.as_ref().and_then(|info| {
-                    info.all_chapters.get(info.chapter_index + 1).and_then(|ch| {
-                        if ch.external_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
-                            None
-                        } else {
-                            Some(ch.id.clone())
-                        }
-                    })
+                    find_next_readable_chapter_index(&info.all_chapters, info.chapter_index)
+                        .map(|idx| {
+                            let ch = &info.all_chapters[idx];
+                            let sid = if !ch.source_id.trim().is_empty() {
+                                ch.source_id.clone()
+                            } else {
+                                self.active_remote_source_id.clone()
+                            };
+                            (ch.id.clone(), sid)
+                        })
                 });
                 let local_next = reader.local_chapter_info.as_ref().and_then(|local| {
                     local
@@ -2522,7 +3775,7 @@ impl SolsticeApp {
             return Task::none();
         }
 
-        if let Some(next_chapter_id) = remote_next {
+        if let Some((next_chapter_id, next_source_id)) = remote_next {
             let already_staged = self
                 .next_chapter_staging
                 .as_ref()
@@ -2536,13 +3789,18 @@ impl SolsticeApp {
                 return Task::none();
             }
 
+            let Ok(next_source) = self.resolve_source(&next_source_id) else {
+                return Task::none();
+            };
+
             self.next_chapter_prefetch_inflight = Some((next_chapter_id.clone(), gen));
             let ch_id_task = next_chapter_id.clone();
 
             return Task::perform(
                 async move {
                     let container =
-                        formats::RemoteChapterContainer::open(&ch_id_task, false).await?;
+                        formats::RemoteChapterContainer::open_from_source(next_source, &ch_id_task)
+                            .await?;
                     let arc_container: Arc<dyn BookContainer> = Arc::new(container);
                     let total = arc_container.page_count();
                     let prefetch_count = total.min(3);
@@ -2642,6 +3900,7 @@ impl SolsticeApp {
                 self.view = AppView::Library(library);
                 Task::none()
             }
+            EpubMessage::ToggleFullscreen => self.update(AppMessage::ToggleFullscreen),
             _ => {
                 let gen = self.load_generation;
                 if let AppView::Epub {
@@ -2695,12 +3954,20 @@ impl SolsticeApp {
     fn release_active_reader_handles(&mut self) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pending_reader_prefs = None;
+        self.in_flight_pages.clear();
+        self.last_persisted_manga_progress = None;
         self.next_chapter_staging = None;
         self.next_chapter_prefetch_inflight = None;
         self.active_remote_cover_url.clear();
-        if let AppView::Manga { pipeline, reader, .. } = &mut self.view {
-            pipeline.clear_cache();
-            reader.clear_cached_handles();
+        match &mut self.view {
+            AppView::Manga { pipeline, reader, .. } => {
+                pipeline.clear_cache();
+                reader.clear_cached_handles();
+            }
+            AppView::Epub { reader, .. } => {
+                reader.clear_cached_handles();
+            }
+            _ => {}
         }
     }
 
@@ -2772,19 +4039,304 @@ fn local_chapter_staging_key(path: &std::path::Path) -> String {
     format!("local:{}", path.display())
 }
 
-fn open_url_in_browser(url: &str) {
+/// Claim an in-flight page load key `(page_index, auto_crop)`.
+/// Returns `true` if newly claimed, or `false` if already in flight.
+fn claim_inflight_page(
+    in_flight: &mut std::collections::HashSet<(usize, bool)>,
+    key: (usize, bool),
+) -> bool {
+    in_flight.insert(key)
+}
+
+/// Release an in-flight page load key upon completion or error so retries are permitted.
+fn release_inflight_page(
+    in_flight: &mut std::collections::HashSet<(usize, bool)>,
+    key: (usize, bool),
+) {
+    in_flight.remove(&key);
+}
+
+fn is_external_chapter(ch: &types::ChapterItem) -> bool {
+    ch.external_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+}
+
+/// Find the nearest readable (non-external) chapter index after `current_index`.
+fn find_next_readable_chapter_index(
+    chapters: &[types::ChapterItem],
+    current_index: usize,
+) -> Option<usize> {
+    if current_index + 1 >= chapters.len() {
+        return None;
+    }
+    ((current_index + 1)..chapters.len()).find(|&idx| !is_external_chapter(&chapters[idx]))
+}
+
+/// Find the nearest readable (non-external) chapter index before `current_index`.
+fn find_prev_readable_chapter_index(
+    chapters: &[types::ChapterItem],
+    current_index: usize,
+) -> Option<usize> {
+    if current_index == 0 || chapters.is_empty() {
+        return None;
+    }
+    let upper = current_index.min(chapters.len());
+    (0..upper).rev().find(|&idx| !is_external_chapter(&chapters[idx]))
+}
+
+/// Strictly validate an external URL before passing it to the OS launcher.
+/// Allows ONLY `http` and `https` schemes with a host, and rejects control characters/newlines.
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("URL contains forbidden control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported URL scheme '{}': only http and https are allowed",
+                other
+            ));
+        }
+    }
+    if !parsed.has_host() {
+        return Err("URL is missing a host".to_string());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+/// Launch a strictly validated HTTP/HTTPS URL using a shell-free OS API (`open::that_detached`).
+/// Never invokes `cmd.exe`, PowerShell, or `sh -c`.
+fn open_url_in_browser(raw_url: &str) -> Result<(), String> {
+    let validated = validate_external_url(raw_url)?;
+    open::that_detached(&validated).map_err(|e| format!("Failed to open browser: {}", e))
+}
+
+/// Locks `active_window_id` to the first/primary window ID so fullscreen/window operations
+/// never drift or spawn duplicate windows. Returns `true` if `id` is the primary window.
+fn register_primary_window_id(slot: &mut Option<window::Id>, id: window::Id) -> bool {
+    match slot {
+        None => {
+            *slot = Some(id);
+            true
+        }
+        Some(existing) => *existing == id,
+    }
+}
+
+/// RAII single-instance guard preventing double-launching `solstice.exe` from opening 2 windows.
+struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                win_single_instance::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_single_instance {
+    use core::ffi::c_void;
+    pub const ERROR_ALREADY_EXISTS: u32 = 183;
+    pub const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn GetLastError() -> u32;
+        pub fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        pub fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        pub fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    pub fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+}
+
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        let mutex_name = win_single_instance::to_wide("Local\\SolsticeDesktopReaderSingleInstance");
+        unsafe {
+            let handle = win_single_instance::CreateMutexW(
+                std::ptr::null_mut(),
+                0,
+                mutex_name.as_ptr(),
+            );
+            if handle.is_null() {
+                // If mutex creation unexpectedly fails, allow launch rather than blocking the user.
+                return Some(SingleInstanceGuard {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            if win_single_instance::GetLastError() == win_single_instance::ERROR_ALREADY_EXISTS {
+                win_single_instance::CloseHandle(handle);
+                let title = win_single_instance::to_wide("✦ SOLSTICE ✦");
+                let hwnd = win_single_instance::FindWindowW(std::ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    win_single_instance::ShowWindow(hwnd, win_single_instance::SW_RESTORE);
+                    win_single_instance::SetForegroundWindow(hwnd);
+                }
+                return None;
+            }
+            Some(SingleInstanceGuard { handle })
+        }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        Some(SingleInstanceGuard {})
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+fn filter_app_events(
+    event: Event,
+    _status: event::Status,
+    _id: window::Id,
+) -> Option<AppMessage> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { .. })
+        | Event::Window(window::Event::Resized(_)) => Some(AppMessage::Event(event)),
+        _ => None,
+    }
+}
+
+fn filter_library_events(
+    event: Event,
+    _status: event::Status,
+    _id: window::Id,
+) -> Option<AppMessage> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { .. })
+        | Event::Window(window::Event::Resized(_))
+        | Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => Some(AppMessage::Event(event)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_single_window_guard_tracks_primary_only() {
+        let mut slot: Option<window::Id> = None;
+        let primary = window::Id::unique();
+        let duplicate = window::Id::unique();
+
+        assert!(register_primary_window_id(&mut slot, primary));
+        assert_eq!(slot, Some(primary));
+        // Repeated registration of the primary window stays valid
+        assert!(register_primary_window_id(&mut slot, primary));
+        // A second distinct window ID is rejected and does not overwrite the primary ID
+        assert!(!register_primary_window_id(&mut slot, duplicate));
+        assert_eq!(slot, Some(primary));
+    }
+
+    fn make_chapter(id: &str, ext: Option<&str>) -> types::ChapterItem {
+        types::ChapterItem {
+            id: id.to_string(),
+            source_id: PRIMARY_SOURCE_ID.to_string(),
+            manga_id: "m1".to_string(),
+            chapter_number: id.to_string(),
+            title: format!("Ch {id}"),
+            language: "en".to_string(),
+            publish_date: "2026-01-01".to_string(),
+            downloaded: false,
+            read: false,
+            external_url: ext.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_validate_external_url_security() {
+        assert!(validate_external_url("https://mangaplus.shueisha.co.jp/viewer/123").is_ok());
+        assert!(validate_external_url("http://example.com/ch1?a=1&b=2").is_ok());
+
+        // Reject dangerous schemes, empty strings, and control chars/newlines
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("   ").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://example.com/ok\ncalc.exe").is_err());
+        assert!(validate_external_url("https://example.com/ok\r\n& calc").is_err());
+        assert!(validate_external_url("https://example.com/\0null").is_err());
+    }
+
+    #[test]
+    fn test_inflight_page_deduplication_and_release() {
+        let mut in_flight = std::collections::HashSet::new();
+        assert!(claim_inflight_page(&mut in_flight, (0, false)));
+        // Duplicate request for same (page, auto_crop) is skipped
+        assert!(!claim_inflight_page(&mut in_flight, (0, false)));
+        // Different crop mode is distinct
+        assert!(claim_inflight_page(&mut in_flight, (0, true)));
+
+        // Releasing allows retry/reload
+        release_inflight_page(&mut in_flight, (0, false));
+        assert!(claim_inflight_page(&mut in_flight, (0, false)));
+    }
+
+    #[test]
+    fn test_skip_consecutive_external_chapters_both_directions() {
+        let chapters = vec![
+            make_chapter("1", None),
+            make_chapter("2", Some("https://tapas.io/2")),
+            make_chapter("3", Some("https://tapas.io/3")),
+            make_chapter("4", None),
+            make_chapter("5", Some("https://tapas.io/5")),
+        ];
+
+        assert_eq!(find_next_readable_chapter_index(&chapters, 0), Some(3));
+        assert_eq!(find_next_readable_chapter_index(&chapters, 3), None);
+        assert_eq!(find_prev_readable_chapter_index(&chapters, 3), Some(0));
+        assert_eq!(find_prev_readable_chapter_index(&chapters, 0), None);
+    }
+
+    #[test]
+    fn test_subscription_event_filters() {
+        let win_id = window::Id::unique();
+        let cursor_ev = Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(10.0, 20.0),
+        });
+        let resize_ev = Event::Window(window::Event::Resized(iced::Size::new(1280.0, 720.0)));
+        let key_ev = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        });
+
+        assert!(filter_app_events(cursor_ev.clone(), event::Status::Ignored, win_id).is_none());
+        assert!(filter_app_events(resize_ev.clone(), event::Status::Ignored, win_id).is_some());
+        assert!(filter_app_events(key_ev.clone(), event::Status::Ignored, win_id).is_some());
+
+        assert!(filter_library_events(cursor_ev, event::Status::Ignored, win_id).is_some());
+        assert!(filter_library_events(resize_ev, event::Status::Ignored, win_id).is_some());
+        assert!(filter_library_events(key_ev, event::Status::Ignored, win_id).is_some());
     }
 }

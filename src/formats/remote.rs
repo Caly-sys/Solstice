@@ -8,26 +8,28 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::Deserialize;
 
 use crate::formats::BookContainer;
-use crate::types::{EpubSpineItem, TocItem};
+use crate::sources::{apply_headers, MangaSource};
+use crate::types::{EpubSpineItem, PageSource, TocItem};
 
 const USER_AGENT: &str = "Solstice/0.1 (github.com/solstice/reader)";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 const ERROR_SNIPPET_MAX_CHARS: usize = 300;
 
-/// Global semaphore limiting concurrent remote page downloads to 3 across the pipeline.
+/// Global semaphore limiting concurrent remote page downloads across the pipeline.
 static REMOTE_PAGE_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
 fn get_remote_semaphore() -> &'static tokio::sync::Semaphore {
-    REMOTE_PAGE_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(3))
+    REMOTE_PAGE_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(4))
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -104,16 +106,18 @@ struct AtHomeChapterData {
     data_saver: Vec<String>,
 }
 
-/// Remote chapter container streaming pages directly into memory from MangaDex.
+/// Remote chapter container streaming pages directly into memory from a `MangaSource` or MangaDex.
 pub struct RemoteChapterContainer {
     client: reqwest::Client,
     chapter_id: String,
     data_saver: bool,
-    page_urls: RwLock<Vec<String>>,
+    source: Option<Arc<dyn MangaSource>>,
+    page_urls: RwLock<Vec<PageSource>>,
     cached_pages: RwLock<HashMap<usize, Vec<u8>>>,
     cached_dims: RwLock<HashMap<usize, (u32, u32)>>,
     refresh_counter: AtomicUsize,
     refresh_lock: tokio::sync::Mutex<()>,
+    in_flight_locks: std::sync::Mutex<HashMap<usize, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl RemoteChapterContainer {
@@ -121,21 +125,59 @@ impl RemoteChapterContainer {
     pub async fn open(chapter_id: &str, data_saver: bool) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let urls = Self::fetch_page_urls(&client, chapter_id, data_saver).await?;
+        let urls = Self::fetch_page_urls(&client, chapter_id, data_saver)
+            .await?
+            .into_iter()
+            .map(PageSource::simple)
+            .collect();
 
         Ok(Self {
             client,
             chapter_id: chapter_id.to_string(),
             data_saver,
+            source: None,
             page_urls: RwLock::new(urls),
             cached_pages: RwLock::new(HashMap::new()),
             cached_dims: RwLock::new(HashMap::new()),
             refresh_counter: AtomicUsize::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
+            in_flight_locks: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Opens and initializes a `RemoteChapterContainer` using any `MangaSource` connector.
+    pub async fn open_from_source(source: Arc<dyn MangaSource>, chapter_id: &str) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let pages = source.fetch_page_urls(chapter_id).await?;
+        if pages.is_empty() {
+            anyhow::bail!(
+                "Chapter '{chapter_id}' on '{}' has 0 hosted pages",
+                source.name()
+            );
+        }
+
+        Ok(Self {
+            client,
+            chapter_id: chapter_id.to_string(),
+            data_saver: false,
+            source: Some(source),
+            page_urls: RwLock::new(pages),
+            cached_pages: RwLock::new(HashMap::new()),
+            cached_dims: RwLock::new(HashMap::new()),
+            refresh_counter: AtomicUsize::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            in_flight_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -255,9 +297,17 @@ impl RemoteChapterContainer {
         }
     }
 
-    /// Re-fetches the at-home server endpoint to refresh expired tokens on 404/410.
+    /// Re-fetches the page URL list to refresh expired tokens on 404/410.
     async fn refresh_urls(&self) -> Result<()> {
-        let new_urls = Self::fetch_page_urls(&self.client, &self.chapter_id, self.data_saver).await?;
+        let new_urls = if let Some(source) = &self.source {
+            source.fetch_page_urls(&self.chapter_id).await?
+        } else {
+            Self::fetch_page_urls(&self.client, &self.chapter_id, self.data_saver)
+                .await?
+                .into_iter()
+                .map(PageSource::simple)
+                .collect()
+        };
         if let Ok(mut lock) = self.page_urls.write() {
             *lock = new_urls;
             self.refresh_counter.fetch_add(1, Ordering::SeqCst);
@@ -265,28 +315,57 @@ impl RemoteChapterContainer {
         Ok(())
     }
 
+    /// Returns the per-page single-flight mutex so concurrent requests for the same page coalesce.
+    fn page_lock(&self, index: usize) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .in_flight_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(index)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Fetches page bytes asynchronously with automatic 404/410 token refresh and bounded 429/transient retries.
     async fn fetch_page_bytes_async(&self, index: usize) -> Result<Vec<u8>> {
+        if let Ok(cache) = self.cached_pages.read() {
+            if let Some(bytes) = cache.get(&index) {
+                return Ok(bytes.clone());
+            }
+        }
+
+        let page_lock = self.page_lock(index);
+        let _page_guard = page_lock.lock().await;
+
+        if let Ok(cache) = self.cached_pages.read() {
+            if let Some(bytes) = cache.get(&index) {
+                return Ok(bytes.clone());
+            }
+        }
+
         let mut has_refreshed = false;
         let mut attempt: u32 = 0;
 
         let bytes = loop {
-            let (url, refresh_epoch_before) = {
+            let (page, refresh_epoch_before) = {
                 let guard = self
                     .page_urls
                     .read()
                     .map_err(|e| anyhow::anyhow!("URL lock poisoned: {e}"))?;
-                let u = guard.get(index).cloned().ok_or_else(|| {
+                let p = guard.get(index).cloned().ok_or_else(|| {
                     anyhow::anyhow!("Page index {index} out of bounds (len {})", guard.len())
                 })?;
-                (u, self.refresh_counter.load(Ordering::SeqCst))
+                (p, self.refresh_counter.load(Ordering::SeqCst))
             };
+            let url = page.url.clone();
 
             // Acquire rate-limiting permit (max 3 concurrent page fetches) for this request
             let sem = get_remote_semaphore();
             let permit = sem.acquire().await.ok();
 
-            let req_res = self.client.get(&url).send().await;
+            let req_res = apply_headers(self.client.get(&url), &page.headers)
+                .send()
+                .await;
 
             match req_res {
                 Ok(resp) => {
@@ -473,15 +552,17 @@ mod tests {
             chapter_id: "test-ch-123".to_string(),
             client: reqwest::Client::new(),
             data_saver: false,
+            source: None,
             page_urls: RwLock::new(vec![
-                "https://uploads.mangadex.org/data/hash/page1.jpg".to_string(),
-                "https://uploads.mangadex.org/data/hash/page2.jpg".to_string(),
-                "https://uploads.mangadex.org/data/hash/page3.jpg".to_string(),
+                PageSource::simple("https://uploads.mangadex.org/data/hash/page1.jpg".to_string()),
+                PageSource::simple("https://uploads.mangadex.org/data/hash/page2.jpg".to_string()),
+                PageSource::simple("https://uploads.mangadex.org/data/hash/page3.jpg".to_string()),
             ]),
             cached_pages: RwLock::new(HashMap::new()),
             cached_dims: RwLock::new(HashMap::new()),
             refresh_counter: AtomicUsize::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
+            in_flight_locks: std::sync::Mutex::new(HashMap::new()),
         };
 
         assert_eq!(container.page_count(), 3);
@@ -528,5 +609,27 @@ mod tests {
             .expect("Encode test PNG");
 
         assert_eq!(RemoteChapterContainer::sniff_dimensions(&buf), Some((2, 3)));
+    }
+
+    #[test]
+    fn test_page_lock_deduplicates_per_index() {
+        let container = RemoteChapterContainer {
+            chapter_id: "test-ch-lock".to_string(),
+            client: reqwest::Client::new(),
+            data_saver: false,
+            source: None,
+            page_urls: RwLock::new(vec![
+                PageSource::simple("https://example.com/1.png".to_string()),
+                PageSource::simple("https://example.com/2.png".to_string()),
+            ]),
+            cached_pages: RwLock::new(HashMap::new()),
+            cached_dims: RwLock::new(HashMap::new()),
+            refresh_counter: AtomicUsize::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            in_flight_locks: std::sync::Mutex::new(HashMap::new()),
+        };
+
+        assert!(Arc::ptr_eq(&container.page_lock(0), &container.page_lock(0)));
+        assert!(!Arc::ptr_eq(&container.page_lock(0), &container.page_lock(1)));
     }
 }

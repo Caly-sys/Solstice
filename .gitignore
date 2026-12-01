@@ -24,3 +24,6 @@ Desktop.ini
 
 # Logs
 *.log
+
+# Local Impeccable hooks config
+.impeccable/

@@ -9,13 +9,14 @@
 
 use std::path::{Path, PathBuf};
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, stack, text, text_input, Image, Space,
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, ContentFit, Element, Length, Point, Task};
 
 use crate::db::{Database, DbChapter, SeriesWithChapters};
 use crate::formats;
 use crate::types::{BookFormat, BookMetadata};
+use crate::ui::components::clipped_image::ClippedImage;
 use crate::ui::components::context_menu::{
     view_context_menu_overlay, view_delete_confirmation_modal, ContextMenuAction,
     ContextMenuState, ContextMenuTarget, PendingDelete,
@@ -817,7 +818,7 @@ impl Library {
         .on_press(LibraryMessage::BackToSeriesGrid);
 
         let cover_view: Element<'a, LibraryMessage> = if let Some(ref path) = series.series.cover_path {
-            Image::new(iced::widget::image::Handle::from_path(path))
+            ClippedImage::new(iced::widget::image::Handle::from_path(path))
                 .content_fit(ContentFit::Cover)
                 .width(Length::Fixed(140.0))
                 .height(Length::Fixed(210.0))

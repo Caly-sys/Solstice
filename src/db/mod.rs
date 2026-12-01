@@ -4,7 +4,10 @@ use directories::ProjectDirs;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{BookFormat, BookMetadata, DownloadStatus, DownloadTask};
+use crate::types::{
+    BookFormat, BookMetadata, CustomSourceConfig, DownloadStatus, DownloadTask, SourceAuth,
+    SourceKind,
+};
 
 /// Bookmark entry attached to a book and page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,6 +32,8 @@ pub struct ReadingHistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OnlineHistoryEntry {
     pub id: i64,
+    #[serde(default = "crate::types::default_source_id")]
+    pub source_id: String,
     pub manga_id: String,
     pub manga_title: String,
     pub cover_url: String,
@@ -701,6 +706,42 @@ impl Database {
         }
     }
 
+    /// Associates a series row with its remote provider ID (e.g. `"mangadex"` or custom source ID).
+    pub fn set_series_provider_id(&self, series_id: i64, provider_id: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let effective = if provider_id.trim().is_empty() {
+            "mangadex"
+        } else {
+            provider_id.trim()
+        };
+        conn.execute(
+            "UPDATE series SET provider_id = ?1 WHERE id = ?2",
+            params![effective, series_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the provider ID for a series row, defaulting to `"mangadex"`.
+    pub fn get_series_provider_id(&self, series_id: i64) -> anyhow::Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let res: rusqlite::Result<String> = conn.query_row(
+            "SELECT provider_id FROM series WHERE id = ?1",
+            params![series_id],
+            |row| row.get(0),
+        );
+        match res {
+            Ok(p) if !p.trim().is_empty() => Ok(p),
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok("mangadex".to_string()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Updates the cover image path for a series.
     pub fn update_series_cover(&self, series_id: i64, cover_path: &Path) -> anyhow::Result<()> {
         let conn = self
@@ -1359,6 +1400,135 @@ impl Database {
         Ok(result)
     }
 
+    /// Returns recent reading history items (merged local series + online MangaDex history),
+    /// ordered by most recently read, capped at `limit` (typically 12-15) for the Continue Reading shelf.
+    pub fn list_continue_reading(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::types::ContinueReadingItem>> {
+        let cap = limit.max(1);
+        let mut by_source: std::collections::HashMap<String, crate::types::ContinueReadingItem> =
+            std::collections::HashMap::new();
+        let mut standalone_local: Vec<crate::types::ContinueReadingItem> = Vec::new();
+
+        // 1. Online reading history (most recent per manga_id)
+        let online_entries = self.list_online_history(cap.saturating_mul(4))?;
+        for entry in online_entries {
+            if by_source.contains_key(&entry.manga_id) {
+                continue;
+            }
+            let cover_candidate = self.covers_dir().join(format!("{}.jpg", entry.manga_id));
+            let cover_path = if cover_candidate.is_file() {
+                Some(cover_candidate)
+            } else {
+                None
+            };
+            let progress_ratio = if entry.total_pages > 0 {
+                ((entry.page_index + 1) as f32 / entry.total_pages as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let last_chapter_label = if entry.chapter_number.trim().is_empty() {
+                if entry.chapter_title.trim().is_empty() {
+                    "Ch. ?".to_string()
+                } else {
+                    entry.chapter_title.clone()
+                }
+            } else {
+                format!("Ch. {}", entry.chapter_number.trim())
+            };
+
+            by_source.insert(
+                entry.manga_id.clone(),
+                crate::types::ContinueReadingItem {
+                    title: entry.manga_title,
+                    cover_path,
+                    cover_url: if entry.cover_url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(entry.cover_url)
+                    },
+                    last_chapter_label,
+                    progress_ratio,
+                    updated_at: entry.updated_at,
+                    local_series_id: None,
+                    remote_manga_id: Some(entry.manga_id),
+                    source_id: if entry.source_id.trim().is_empty() {
+                        "mangadex".to_string()
+                    } else {
+                        entry.source_id
+                    },
+                },
+            );
+        }
+
+        // 2. Local series with reading progress
+        let all_series = self.list_series(None)?;
+        for swc in all_series {
+            let active_ch = swc
+                .chapters
+                .iter()
+                .rev()
+                .find(|c| c.current_page > 0 || c.is_read);
+            let Some(ch) = active_ch else {
+                continue;
+            };
+            let progress_ratio = if ch.is_read {
+                1.0
+            } else if ch.page_count > 0 {
+                ((ch.current_page + 1) as f32 / ch.page_count as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let last_chapter_label = if ch.chapter_number > 0.0 {
+                if (ch.chapter_number.fract()).abs() < f64::EPSILON {
+                    format!("Ch. {}", ch.chapter_number as i64)
+                } else {
+                    format!("Ch. {}", ch.chapter_number)
+                }
+            } else if !ch.title.trim().is_empty() {
+                ch.title.clone()
+            } else {
+                "Ch. 1".to_string()
+            };
+
+            let provider_id = swc
+                .series
+                .id
+                .and_then(|sid| self.get_series_provider_id(sid).ok())
+                .unwrap_or_else(|| "mangadex".to_string());
+
+            let local_item = crate::types::ContinueReadingItem {
+                title: swc.series.title.clone(),
+                cover_path: swc.series.cover_path.clone(),
+                cover_url: None,
+                last_chapter_label,
+                progress_ratio,
+                updated_at: swc.series.updated_at,
+                local_series_id: swc.series.id,
+                remote_manga_id: swc.series.source_id.clone(),
+                source_id: provider_id,
+            };
+
+            if let Some(ref sid) = swc.series.source_id {
+                match by_source.get(sid) {
+                    Some(existing) if existing.updated_at >= local_item.updated_at => {}
+                    _ => {
+                        by_source.insert(sid.clone(), local_item);
+                    }
+                }
+            } else {
+                standalone_local.push(local_item);
+            }
+        }
+
+        let mut merged: Vec<crate::types::ContinueReadingItem> =
+            by_source.into_values().chain(standalone_local).collect();
+        merged.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        merged.truncate(cap);
+        Ok(merged)
+    }
+
     /// Inserts or updates online reading progress for a chapter.
     pub fn upsert_online_history(&self, entry: &OnlineHistoryEntry) -> anyhow::Result<()> {
         let conn = self
@@ -1372,13 +1542,20 @@ impl Database {
             entry.updated_at
         };
 
+        let source_id = if entry.source_id.trim().is_empty() {
+            "mangadex"
+        } else {
+            entry.source_id.trim()
+        };
+
         conn.execute(
             "INSERT INTO online_reading_history (
-                 manga_id, manga_title, cover_url, chapter_id,
+                 source_id, manga_id, manga_title, cover_url, chapter_id,
                  chapter_number, chapter_title, page_index, total_pages, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(chapter_id) DO UPDATE SET
+                 source_id = excluded.source_id,
                  manga_id = excluded.manga_id,
                  manga_title = excluded.manga_title,
                  cover_url = excluded.cover_url,
@@ -1388,6 +1565,7 @@ impl Database {
                  total_pages = excluded.total_pages,
                  updated_at = excluded.updated_at",
             params![
+                source_id,
                 entry.manga_id,
                 entry.manga_title,
                 entry.cover_url,
@@ -1411,7 +1589,7 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, manga_id, manga_title, cover_url, chapter_id,
+            "SELECT id, source_id, manga_id, manga_title, cover_url, chapter_id,
                     chapter_number, chapter_title, page_index, total_pages, updated_at
              FROM online_reading_history
              ORDER BY updated_at DESC, id DESC
@@ -1419,19 +1597,20 @@ impl Database {
         )?;
 
         let rows = stmt.query_map(params![limit as i64], |row| {
-            let page_index: i64 = row.get(7)?;
-            let total_pages: i64 = row.get(8)?;
+            let page_index: i64 = row.get(8)?;
+            let total_pages: i64 = row.get(9)?;
             Ok(OnlineHistoryEntry {
                 id: row.get(0)?,
-                manga_id: row.get(1)?,
-                manga_title: row.get(2)?,
-                cover_url: row.get(3)?,
-                chapter_id: row.get(4)?,
-                chapter_number: row.get(5)?,
-                chapter_title: row.get(6)?,
+                source_id: row.get(1)?,
+                manga_id: row.get(2)?,
+                manga_title: row.get(3)?,
+                cover_url: row.get(4)?,
+                chapter_id: row.get(5)?,
+                chapter_number: row.get(6)?,
+                chapter_title: row.get(7)?,
                 page_index: page_index.max(0) as usize,
                 total_pages: total_pages.max(0) as usize,
-                updated_at: row.get(9)?,
+                updated_at: row.get(10)?,
             })
         })?;
 
@@ -1453,7 +1632,7 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, manga_id, manga_title, cover_url, chapter_id,
+            "SELECT id, source_id, manga_id, manga_title, cover_url, chapter_id,
                     chapter_number, chapter_title, page_index, total_pages, updated_at
              FROM online_reading_history
              WHERE chapter_id = ?1",
@@ -1461,23 +1640,48 @@ impl Database {
 
         let mut rows = stmt.query(params![chapter_id])?;
         if let Some(row) = rows.next()? {
-            let page_index: i64 = row.get(7)?;
-            let total_pages: i64 = row.get(8)?;
+            let page_index: i64 = row.get(8)?;
+            let total_pages: i64 = row.get(9)?;
             Ok(Some(OnlineHistoryEntry {
                 id: row.get(0)?,
-                manga_id: row.get(1)?,
-                manga_title: row.get(2)?,
-                cover_url: row.get(3)?,
-                chapter_id: row.get(4)?,
-                chapter_number: row.get(5)?,
-                chapter_title: row.get(6)?,
+                source_id: row.get(1)?,
+                manga_id: row.get(2)?,
+                manga_title: row.get(3)?,
+                cover_url: row.get(4)?,
+                chapter_id: row.get(5)?,
+                chapter_number: row.get(6)?,
+                chapter_title: row.get(7)?,
                 page_index: page_index.max(0) as usize,
                 total_pages: total_pages.max(0) as usize,
-                updated_at: row.get(9)?,
+                updated_at: row.get(10)?,
             }))
         } else {
             Ok(None)
         }
+    }
+
+    /// Returns the set of online chapter IDs marked completed (`page_index + 1 >= total_pages`) for `manga_id`.
+    pub fn get_read_online_chapter_ids(
+        &self,
+        manga_id: &str,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT chapter_id
+             FROM online_reading_history
+             WHERE manga_id = ?1 AND total_pages > 0 AND (page_index + 1) >= total_pages",
+        )?;
+
+        let rows = stmt.query_map(params![manga_id], |row| row.get::<_, String>(0))?;
+        let mut ids = std::collections::HashSet::new();
+        for ch_id in rows {
+            ids.insert(ch_id?);
+        }
+        Ok(ids)
     }
 
     /// Persists or updates a download task in the `download_queue` table.
@@ -1495,14 +1699,19 @@ impl Database {
             DownloadStatus::Failed(err) => ("Failed", Some(err.as_str())),
             DownloadStatus::Paused => ("Paused", None),
         };
+        let source_id = if task.source_id.trim().is_empty() {
+            "mangadex"
+        } else {
+            task.source_id.trim()
+        };
 
         conn.execute(
             "INSERT INTO download_queue (
                  id, manga_id, manga_title, chapter_id, chapter_number,
                  total_pages, downloaded_pages, status_kind, status_error,
-                 created_at, updated_at
+                 source_id, created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  manga_id = excluded.manga_id,
                  manga_title = excluded.manga_title,
@@ -1512,6 +1721,7 @@ impl Database {
                  downloaded_pages = excluded.downloaded_pages,
                  status_kind = excluded.status_kind,
                  status_error = excluded.status_error,
+                 source_id = excluded.source_id,
                  updated_at = excluded.updated_at",
             params![
                 task.id,
@@ -1523,6 +1733,7 @@ impl Database {
                 task.downloaded_pages as i64,
                 status_kind,
                 status_error,
+                source_id,
                 now,
                 now,
             ],
@@ -1559,7 +1770,7 @@ impl Database {
         let tasks: Vec<DownloadTask> = {
             let mut stmt = tx.prepare(
                 "SELECT id, manga_id, manga_title, chapter_id, chapter_number,
-                        total_pages, downloaded_pages, status_kind, status_error
+                        total_pages, downloaded_pages, status_kind, status_error, source_id
                  FROM download_queue
                  ORDER BY created_at ASC, rowid ASC",
             )?;
@@ -1569,6 +1780,10 @@ impl Database {
                 let downloaded_pages: i64 = row.get(6)?;
                 let status_kind: String = row.get(7)?;
                 let status_error: Option<String> = row.get(8)?;
+                let source_id: String = row
+                    .get::<_, Option<String>>(9)?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "mangadex".to_string());
 
                 let status = match status_kind.as_str() {
                     "Pending" => DownloadStatus::Pending,
@@ -1588,6 +1803,7 @@ impl Database {
                     total_pages: total_pages.max(0) as usize,
                     downloaded_pages: downloaded_pages.max(0) as usize,
                     status,
+                    source_id,
                 })
             })?;
 
@@ -1778,6 +1994,111 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+
+    /// Lists all configured custom sources ordered by creation time and name.
+    pub fn list_custom_sources(&self) -> anyhow::Result<Vec<CustomSourceConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, base_url, auth_json, manifest_json, enabled
+             FROM custom_sources
+             ORDER BY created_at ASC, name ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let base_url: String = row.get(3)?;
+            let auth_json: String = row.get(4)?;
+            let manifest_json: Option<String> = row.get(5)?;
+            let enabled: i64 = row.get(6)?;
+
+            let auth: SourceAuth =
+                serde_json::from_str(&auth_json).unwrap_or(SourceAuth::None);
+
+            Ok(CustomSourceConfig {
+                id,
+                name,
+                kind: SourceKind::from_str_lossy(&kind_str),
+                base_url,
+                auth,
+                manifest_json,
+                enabled: enabled != 0,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    /// Inserts or updates a custom source configuration.
+    pub fn upsert_custom_source(&self, config: &CustomSourceConfig) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let now = now_secs();
+        let auth_json = serde_json::to_string(&config.auth)?;
+
+        conn.execute(
+            "INSERT INTO custom_sources (
+                 id, name, kind, base_url, auth_json, manifest_json, enabled, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 kind = excluded.kind,
+                 base_url = excluded.base_url,
+                 auth_json = excluded.auth_json,
+                 manifest_json = excluded.manifest_json,
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at",
+            params![
+                config.id,
+                config.name,
+                config.kind.as_str(),
+                config.base_url,
+                auth_json,
+                config.manifest_json,
+                if config.enabled { 1 } else { 0 },
+                now,
+                now,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Updates whether a custom source is enabled.
+    pub fn set_custom_source_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let now = now_secs();
+        conn.execute(
+            "UPDATE custom_sources SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Permanently removes a custom source configuration by ID.
+    pub fn delete_custom_source(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        conn.execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 /// Executes DDL schema creation and enables foreign key constraints.
@@ -1873,12 +2194,29 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_online_history_updated ON online_reading_history(updated_at DESC);",
     )?;
 
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS custom_sources (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            auth_json TEXT NOT NULL DEFAULT '{\"type\":\"None\"}',
+            manifest_json TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );"
+    )?;
+
     // Safe migration for existing schemas
     let _ = conn.execute("ALTER TABLE books ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE books ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE books ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE series ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE chapters ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE series ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'mangadex'", []);
+    let _ = conn.execute("ALTER TABLE online_reading_history ADD COLUMN source_id TEXT NOT NULL DEFAULT 'mangadex'", []);
+    let _ = conn.execute("ALTER TABLE download_queue ADD COLUMN source_id TEXT NOT NULL DEFAULT 'mangadex'", []);
 
     Ok(())
 }
@@ -2389,5 +2727,180 @@ mod tests {
         std::fs::remove_file(temp.path().join("ch121.cbz")).unwrap();
         db.prune_missing_files().unwrap();
         assert!(db.list_series(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_list_continue_reading_orders_by_most_recent() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Insert older online entry (t = 1000) and newer online entry (t = 3000)
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".to_string(),
+            manga_id: "md-old".to_string(),
+            manga_title: "Older Online".to_string(),
+            cover_url: String::new(),
+            chapter_id: "ch-old".to_string(),
+            chapter_number: "12".to_string(),
+            chapter_title: "Chapter 12".to_string(),
+            page_index: 4,
+            total_pages: 20,
+            updated_at: 1000,
+        })
+        .unwrap();
+
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".to_string(),
+            manga_id: "md-new".to_string(),
+            manga_title: "Newest Online".to_string(),
+            cover_url: String::new(),
+            chapter_id: "ch-new".to_string(),
+            chapter_number: "45".to_string(),
+            chapter_title: "Chapter 45".to_string(),
+            page_index: 9,
+            total_pages: 10,
+            updated_at: 3000,
+        })
+        .unwrap();
+
+        // Insert local series with progress at t = 2000 (middle)
+        let s_id = db.get_or_create_series("Middle Local", None, None).unwrap();
+        let ch_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id: s_id,
+                title: "Chapter 3".to_string(),
+                chapter_number: 3.0,
+                file_path: PathBuf::from("middle_ch3.cbz"),
+                page_count: 25,
+                current_page: 10,
+                is_read: false,
+            })
+            .unwrap();
+        db.update_chapter_progress(ch_id, 10, 25).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE series SET updated_at = 2000 WHERE id = ?1", params![s_id])
+                .unwrap();
+        }
+
+        let items = db.list_continue_reading(12).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].title, "Newest Online");
+        assert_eq!(items[0].last_chapter_label, "Ch. 45");
+        assert_eq!(items[1].title, "Middle Local");
+        assert_eq!(items[1].last_chapter_label, "Ch. 3");
+        assert_eq!(items[1].local_series_id, Some(s_id));
+        assert_eq!(items[2].title, "Older Online");
+    }
+
+    #[test]
+    fn test_custom_sources_crud_and_migration_defaults() {
+        let db = Database::open_in_memory().unwrap();
+
+        let cfg = CustomSourceConfig {
+            id: "suwayomi-home".to_string(),
+            name: "Home Suwayomi".to_string(),
+            kind: SourceKind::Suwayomi,
+            base_url: "http://127.0.0.1:4567".to_string(),
+            auth: SourceAuth::Basic {
+                username: "reader".to_string(),
+                password: "secret".to_string(),
+            },
+            manifest_json: None,
+            enabled: true,
+        };
+        db.upsert_custom_source(&cfg).unwrap();
+
+        let listed = db.list_custom_sources().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], cfg);
+
+        db.set_custom_source_enabled("suwayomi-home", false).unwrap();
+        let updated = db.list_custom_sources().unwrap();
+        assert!(!updated[0].enabled);
+
+        // Migration default checks: existing/new series, download queue, and online history default to 'mangadex'
+        let s_id = db.get_or_create_series("Default Source Series", Some("uuid-abc"), None).unwrap();
+        assert_eq!(db.get_series_provider_id(s_id).unwrap(), "mangadex");
+
+        db.set_series_provider_id(s_id, "suwayomi-home").unwrap();
+        assert_eq!(db.get_series_provider_id(s_id).unwrap(), "suwayomi-home");
+
+        db.upsert_download_task(&DownloadTask {
+            id: "dl-1".to_string(),
+            manga_id: "m1".to_string(),
+            manga_title: "Manga One".to_string(),
+            chapter_id: "c1".to_string(),
+            chapter_number: "1".to_string(),
+            total_pages: 10,
+            downloaded_pages: 0,
+            status: DownloadStatus::Pending,
+            source_id: "suwayomi-home".to_string(),
+        })
+        .unwrap();
+        let tasks = db.load_download_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].source_id, "suwayomi-home");
+
+        db.delete_custom_source("suwayomi-home").unwrap();
+        assert!(db.list_custom_sources().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_read_online_chapter_ids_batches_completed_chapters() {
+        let db = Database::open_in_memory().unwrap();
+
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".into(),
+            manga_id: "manga-read".into(),
+            manga_title: "Test Series".into(),
+            cover_url: String::new(),
+            chapter_id: "ch-done-1".into(),
+            chapter_number: "1".into(),
+            chapter_title: "Ch 1".into(),
+            page_index: 19,
+            total_pages: 20,
+            updated_at: 100,
+        })
+        .unwrap();
+
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".into(),
+            manga_id: "manga-read".into(),
+            manga_title: "Test Series".into(),
+            cover_url: String::new(),
+            chapter_id: "ch-in-progress".into(),
+            chapter_number: "2".into(),
+            chapter_title: "Ch 2".into(),
+            page_index: 5,
+            total_pages: 20,
+            updated_at: 200,
+        })
+        .unwrap();
+
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".into(),
+            manga_id: "other-manga".into(),
+            manga_title: "Other".into(),
+            cover_url: String::new(),
+            chapter_id: "ch-other-done".into(),
+            chapter_number: "1".into(),
+            chapter_title: "Ch 1".into(),
+            page_index: 9,
+            total_pages: 10,
+            updated_at: 300,
+        })
+        .unwrap();
+
+        let read = db.get_read_online_chapter_ids("manga-read").unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(read.contains("ch-done-1"));
+        assert!(!read.contains("ch-in-progress"));
+        assert!(!read.contains("ch-other-done"));
     }
 }

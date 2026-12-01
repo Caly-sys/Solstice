@@ -117,6 +117,7 @@ fn test_epub_reader_full_lifecycle() {
         title: "Prologue: Starlight".to_string(),
         content_html: "<p>HTML prologue</p>".to_string(),
         text_plain: "Deep in the celestial night, whispers echoed across the obsidian sky.\n\nA single star flickered into brilliance.".to_string(),
+        blocks: Vec::new(),
     };
     let _ = reader.update(epub::EpubMessage::SpineLoaded(spine0));
     assert_eq!(reader.current_chapter_title(), "Prologue: Starlight");
@@ -133,6 +134,7 @@ fn test_epub_reader_full_lifecycle() {
         title: "Chapter 1".to_string(),
         content_html: "<div><h1>Chapter 1</h1><p>The dawn brought violet hues to the horizon.</p><p>A quiet melody began to play.</p></div>".to_string(),
         text_plain: String::new(),
+        blocks: Vec::new(),
     };
     let _ = reader.update(epub::EpubMessage::SpineLoaded(spine1));
     let html_paras = reader.parse_paragraphs();
