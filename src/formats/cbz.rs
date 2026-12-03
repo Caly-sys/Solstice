@@ -8,6 +8,8 @@ use image::ImageReader;
 use crate::formats::BookContainer;
 use crate::types::TocItem;
 
+pub(crate) const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Storage abstraction to support reading from either an on-disk File or in-memory Cursor.
 pub enum ArchiveSource {
     File(File),
@@ -119,8 +121,6 @@ impl CbzContainer {
 
     /// Read raw entry bytes by internal file name.
     fn read_entry_bytes(&self, entry_name: &str) -> Result<Vec<u8>> {
-        const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
-
         let mut archive = self.archive.lock()
             .map_err(|_| anyhow::anyhow!("ZipArchive mutex was poisoned"))?;
         let read_result: Result<Vec<u8>, &'static str> = match archive.by_name(entry_name) {

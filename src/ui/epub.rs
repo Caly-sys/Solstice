@@ -376,6 +376,11 @@ impl EpubReader {
         }
     }
 
+    /// Stable scrollable ID for the EPUB chapter content viewport.
+    pub fn content_scroll_id() -> scrollable::Id {
+        scrollable::Id::new("epub-reader-content")
+    }
+
     /// Release all cached inline image handles (e.g., when leaving the EPUB reader).
     pub fn clear_cached_handles(&mut self) {
         self.cached_image_handles.clear();
@@ -720,6 +725,7 @@ impl EpubReader {
             });
 
         scrollable(centered_article)
+            .id(Self::content_scroll_id())
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -1364,5 +1370,17 @@ mod tests {
         let _ = reader.update(EpubMessage::ToggleFullscreen);
         assert!(reader.is_fullscreen);
         let _ = reader.view();
+    }
+
+    #[test]
+    fn content_scroll_id_is_stable_and_supports_snap_to_start() {
+        assert_eq!(
+            EpubReader::content_scroll_id(),
+            scrollable::Id::new("epub-reader-content")
+        );
+        let _task: Task<EpubMessage> = scrollable::snap_to(
+            EpubReader::content_scroll_id(),
+            scrollable::RelativeOffset::START,
+        );
     }
 }

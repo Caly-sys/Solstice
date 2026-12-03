@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 <img src="assets/icon_256.png" alt="Solstice icon" width="112">
 
@@ -21,7 +21,7 @@ Written in Rust with Iced. No WebView.
 </div>
 
 > [!NOTE]
-> Solstice v0.4.0 — pure-Rust desktop reader with multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/EPUB support, Long-Strip mode, persistent download queue, and progress-safe library indexing.
+> Solstice v0.4.1 — pure-Rust desktop reader with multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/CBR/PDF/EPUB support, a one-click Read / Resume button, Long-Strip mode, persistent download queue, and progress-safe library indexing.
 
 ## Features
 
@@ -52,8 +52,8 @@ Written in Rust with Iced. No WebView.
 | :--- | :---: | :--- |
 | CBZ, ZIP | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | JPEG, PNG, WebP, and GIF pages |
 | EPUB | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | Built-in EPUB reader with TOC and chapter progress |
-| CBR, RAR | ![Planned](https://img.shields.io/badge/Planned-64748b?style=flat-square) | Not supported yet (skipped by library scans) |
-| PDF | ![Planned](https://img.shields.io/badge/Planned-64748b?style=flat-square) | Not supported yet (skipped by library scans) |
+| CBR, RAR | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | Unencrypted RAR4/RAR5 and ZIP-backed `.cbr` archives (password-protected unsupported) |
+| PDF | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | Pure-Rust page rendering (hayro); password-protected PDFs unsupported |
 
 ## Getting started
 
@@ -120,7 +120,7 @@ To swap <kbd>←</kbd> and <kbd>→</kbd>, choose **Inverted** under **Arrow Key
 
 ## Known issues
 
-- **CBR / PDF**: `.cbr` and `.pdf` files are not supported yet and are excluded from library scans and file dialogs.
+- **Encrypted files**: Password-protected `.cbr`/`.rar` archives and `.pdf` documents cannot be opened yet.
 - **EPUB styling**: EPUB chapters are rendered as plain formatted text with TOC navigation rather than full HTML/CSS layout.
 
 ## Development

@@ -5,7 +5,8 @@ pub mod suwayomi;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use json_manifest::JsonManifestSource;
@@ -20,6 +21,193 @@ use crate::types::{
 };
 
 pub const PRIMARY_SOURCE_ID: &str = "mangadex";
+
+/// Hard upper bound on chapter page counts parsed from untrusted remote feeds.
+pub const MAX_CHAPTER_PAGES: usize = 2_000;
+
+/// Maximum byte size accepted when downloading a single remote image (64 MiB).
+pub const MAX_IMAGE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum byte size accepted when fetching a remote JSON/XML feed response (10 MiB).
+pub const MAX_FEED_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SAME_ORIGIN_IMAGE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn auth_safe_image_client() -> &'static reqwest::Client {
+    SAME_ORIGIN_IMAGE_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("Solstice/", env!("CARGO_PKG_VERSION")))
+            .redirect(same_origin_redirect_policy())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Returns `true` when `base_url` and `target_url` share the exact same HTTP(S) origin
+/// `(scheme, host, port_or_known_default)`.
+pub fn same_origin(base_url: &str, target_url: &str) -> bool {
+    let Ok(base) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Ok(target) = url::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    if !matches!(base.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https") {
+        return false;
+    }
+    let (Some(base_host), Some(target_host)) = (base.host_str(), target.host_str()) else {
+        return false;
+    };
+    base.scheme() == target.scheme()
+        && base_host.eq_ignore_ascii_case(target_host)
+        && base.port_or_known_default() == target.port_or_known_default()
+}
+
+/// Redirect policy that permits up to 10 redirects strictly within the same origin
+/// as the initial request URL, preventing `Authorization` or custom API-key headers
+/// from being forwarded across origins.
+pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects");
+        }
+        if let Some(first) = attempt.previous().first() {
+            if !same_origin(first.as_str(), attempt.url().as_str()) {
+                return attempt.error("Cross-origin redirect blocked for authenticated request");
+            }
+        }
+        attempt.follow()
+    })
+}
+
+/// Filters `headers` so they are only returned when `target_url` is same-origin with `base_url`.
+pub fn filter_headers_for_url(
+    base_url: &str,
+    target_url: &str,
+    headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    if headers.is_empty() || !same_origin(base_url, target_url) {
+        Vec::new()
+    } else {
+        headers.to_vec()
+    }
+}
+
+/// Streams a `reqwest::Response` into a `Vec<u8>`, aborting if the body exceeds `max_bytes`.
+pub async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            anyhow::bail!(
+                "Response size ({len} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
+            );
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed reading response chunk: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!(
+                "Response body exceeded maximum allowed limit ({max_bytes} bytes)"
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Streams a `reqwest::Response` into a UTF-8 `String`, aborting if the body exceeds `max_bytes`.
+pub async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+fn sanitize_cache_segment(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unnamed".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Computes a safe, canonical cover cache file path under `cache_dir` for `(source_id, manga_id)`.
+/// Neutralizes path traversal characters while keeping primary (`mangadex`) filenames backwards-compatible.
+pub fn cover_cache_path(cache_dir: &Path, source_id: &str, manga_id: &str) -> PathBuf {
+    let trimmed_source = source_id.trim();
+    let safe_manga = sanitize_cache_segment(manga_id);
+    if trimmed_source.is_empty() || trimmed_source == PRIMARY_SOURCE_ID {
+        cache_dir.join(format!("{safe_manga}.jpg"))
+    } else {
+        let safe_source = sanitize_cache_segment(trimmed_source);
+        cache_dir.join(format!("{safe_source}_{safe_manga}.jpg"))
+    }
+}
+
+/// Atomically writes `bytes` to `target` via a unique sibling temp file so concurrent
+/// cover downloads never leave partial/corrupted files on disk.
+pub async fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.jpg");
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    if let Err(e) = tokio::fs::write(&tmp_path, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e.into());
+    }
+
+    match tokio::fs::rename(&tmp_path, target).await {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // On Windows, rename fails if destination already exists; remove and retry once.
+            if target.exists() {
+                let _ = tokio::fs::remove_file(target).await;
+                if tokio::fs::rename(&tmp_path, target).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            // If a concurrent writer already finished writing a non-empty file, treat as success.
+            if let Ok(meta) = tokio::fs::metadata(target).await {
+                if meta.len() > 0 {
+                    return Ok(());
+                }
+            }
+            Err(first_err.into())
+        }
+    }
+}
 
 /// Validates and normalizes a user-provided source base URL.
 /// Allows ONLY `http` and `https` schemes with a host, rejects control characters/newlines,
@@ -127,41 +315,39 @@ pub fn apply_headers(
     req
 }
 
-/// Downloads and caches a cover thumbnail image locally using optional per-source headers.
-pub async fn download_image_to_cache(
+/// Downloads and caches a cover thumbnail image directly to `file_path`, using bounded reads,
+/// same-origin redirect enforcement whenever `headers` is non-empty, and atomic file replacement.
+pub async fn download_image_to_cache_path(
     client: &reqwest::Client,
-    cache_key: &str,
+    file_path: &Path,
     image_url: &str,
     headers: &[(String, String)],
-    cache_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let safe_key: String = cache_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let file_path = cache_dir.join(format!("{safe_key}.jpg"));
-
     if file_path.is_file() {
-        if let Ok(meta) = tokio::fs::metadata(&file_path).await {
+        if let Ok(meta) = tokio::fs::metadata(file_path).await {
             if meta.len() > 0 {
-                return Ok(file_path);
+                return Ok(file_path.to_path_buf());
             }
         }
     }
 
     if image_url.trim().is_empty() {
-        anyhow::bail!("Cannot cache empty cover URL for '{cache_key}'");
+        anyhow::bail!(
+            "Cannot cache empty cover URL for '{}'",
+            file_path.display()
+        );
     }
 
     let validated = validate_source_url(image_url)
         .or_else(|_| resolve_relative_url(image_url, image_url))?;
-    let req = apply_headers(client.get(&validated), headers);
+    // When attaching auth/custom headers, enforce same-origin redirect policy so
+    // credentials cannot be forwarded across hosts via 3xx redirects.
+    let active_client = if headers.is_empty() {
+        client
+    } else {
+        auth_safe_image_client()
+    };
+    let req = apply_headers(active_client.get(&validated), headers);
     let resp = req
         .timeout(Duration::from_secs(15))
         .send()
@@ -172,19 +358,41 @@ pub async fn download_image_to_cache(
     if !status.is_success() {
         anyhow::bail!("Cover download returned HTTP {}", status.as_u16());
     }
-    let bytes = resp
-        .bytes()
+    let bytes = read_bounded_bytes(resp, MAX_IMAGE_RESPONSE_BYTES)
         .await
         .map_err(|e| anyhow::anyhow!("Failed reading cover bytes: {e}"))?;
     if bytes.is_empty() {
         anyhow::bail!("Cover image response was empty");
     }
 
-    if let Some(parent) = file_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&file_path, &bytes).await?;
-    Ok(file_path)
+    write_file_atomic(file_path, &bytes).await?;
+    Ok(file_path.to_path_buf())
+}
+
+/// Downloads and caches a cover thumbnail image locally using optional per-source headers.
+pub async fn download_image_to_cache(
+    client: &reqwest::Client,
+    cache_key: &str,
+    image_url: &str,
+    headers: &[(String, String)],
+    cache_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let safe_key = sanitize_cache_segment(cache_key);
+    let file_path = cache_dir.join(format!("{safe_key}.jpg"));
+    download_image_to_cache_path(client, &file_path, image_url, headers).await
+}
+
+/// Downloads and caches a cover image using the canonical `(source_id, manga_id)` cache path.
+pub async fn download_cover_for_source(
+    client: &reqwest::Client,
+    source_id: &str,
+    manga_id: &str,
+    image_url: &str,
+    headers: &[(String, String)],
+    cache_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let file_path = cover_cache_path(cache_dir, source_id, manga_id);
+    download_image_to_cache_path(client, &file_path, image_url, headers).await
 }
 
 /// Abstract multi-source provider trait implemented by MangaDex, Suwayomi, OPDS, and JSON Manifest sources.
@@ -207,9 +415,26 @@ pub trait MangaSource: Send + Sync {
         self.id() == PRIMARY_SOURCE_ID
     }
 
+    /// Optional base origin URL used to restrict auth headers strictly to same-origin requests.
+    fn origin_url(&self) -> Option<&str> {
+        None
+    }
+
     /// Optional HTTP headers needed to fetch covers or page images from this source.
     fn image_headers(&self) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// Returns image headers safe to attach to `target_url` (same-origin guarded when `origin_url` is set).
+    fn image_headers_for_url(&self, target_url: &str) -> Vec<(String, String)> {
+        let headers = self.image_headers();
+        if headers.is_empty() {
+            return headers;
+        }
+        match self.origin_url() {
+            Some(base) => filter_headers_for_url(base, target_url, &headers),
+            None => headers,
+        }
     }
 
     /// Lightweight connectivity & auth verification returning a human-readable summary.
@@ -501,5 +726,77 @@ mod tests {
 
         let err = registry.resolve_or_err("suwayomi-home").err().unwrap();
         assert!(err.to_string().contains("removed or disabled"));
+    }
+
+    #[test]
+    fn test_same_origin_blocks_cross_origin_auth_headers() {
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("X-API-Key".to_string(), "key-123".to_string()),
+        ];
+
+        assert!(same_origin(
+            "https://komga.example.com/opds",
+            "https://komga.example.com:443/api/cover.jpg"
+        ));
+        assert!(same_origin(
+            "http://127.0.0.1:4567/api",
+            "http://127.0.0.1:4567/images/1.jpg"
+        ));
+
+        // Different host, port, or scheme must fail same-origin check
+        assert!(!same_origin(
+            "https://komga.example.com",
+            "https://cdn.other.com/cover.jpg"
+        ));
+        assert!(!same_origin(
+            "https://komga.example.com",
+            "http://komga.example.com/cover.jpg"
+        ));
+        assert!(!same_origin(
+            "http://127.0.0.1:4567",
+            "http://127.0.0.1:8080/cover.jpg"
+        ));
+
+        assert_eq!(
+            filter_headers_for_url(
+                "https://komga.example.com",
+                "https://komga.example.com/img/1.jpg",
+                &headers
+            )
+            .len(),
+            2
+        );
+        assert!(filter_headers_for_url(
+            "https://komga.example.com",
+            "https://evil-cdn.example.net/img/1.jpg",
+            &headers
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_cover_cache_path_neutralizes_traversal_and_separates_sources() {
+        let cache_dir = Path::new("/tmp/covers");
+
+        // Primary MangaDex keeps clean backwards-compatible filename
+        let md = cover_cache_path(cache_dir, PRIMARY_SOURCE_ID, "abc-123");
+        assert_eq!(md, cache_dir.join("abc-123.jpg"));
+
+        // Non-primary source is namespaced separately from MangaDex and other sources
+        let suw = cover_cache_path(cache_dir, "suwayomi-home", "1");
+        let opds = cover_cache_path(cache_dir, "opds-1", "1");
+        assert_eq!(suw, cache_dir.join("suwayomi-home_1.jpg"));
+        assert_eq!(opds, cache_dir.join("opds-1_1.jpg"));
+        assert_ne!(suw, opds);
+        assert_ne!(suw, cover_cache_path(cache_dir, PRIMARY_SOURCE_ID, "1"));
+
+        // Path traversal characters are neutralized and file stays strictly under cache_dir
+        let traversal = cover_cache_path(cache_dir, "../evil", "../../etc/passwd");
+        assert_eq!(traversal.parent(), Some(cache_dir));
+        let file_name = traversal.file_name().unwrap().to_string_lossy();
+        assert!(!file_name.contains('/'));
+        assert!(!file_name.contains('\\'));
+        assert!(!file_name.contains(".."));
     }
 }

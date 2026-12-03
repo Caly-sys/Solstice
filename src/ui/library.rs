@@ -13,9 +13,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, ContentFit, Element, Length, Point, Task};
 
-use crate::db::{Database, DbChapter, SeriesWithChapters};
+use crate::db::{self, Database, DbChapter, SeriesWithChapters};
 use crate::formats;
-use crate::types::{BookFormat, BookMetadata};
+use crate::types::{BookFormat, BookMetadata, ResumeTarget};
 use crate::ui::components::clipped_image::ClippedImage;
 use crate::ui::components::context_menu::{
     view_context_menu_overlay, view_delete_confirmation_modal, ContextMenuAction,
@@ -70,6 +70,11 @@ pub enum LibraryMessage {
     SeriesSelected(i64),
     BackToSeriesGrid,
     ReadDbChapter(DbChapter),
+    ResumeOrReadSeries {
+        series_id: i64,
+        chapter_index: usize,
+        start_page: usize,
+    },
     ToggleSeriesFavorite(i64),
     ToggleToReadOnly,
     PrevPage,
@@ -92,6 +97,7 @@ pub enum LibraryMessage {
     RequestDeleteChapter(DbChapter),
     ConfirmDelete,
     CancelDelete,
+    DismissError,
 }
 
 // ============================================================================
@@ -102,6 +108,8 @@ pub struct Library {
     pub books: Vec<BookMetadata>,
     pub series_list: Vec<SeriesWithChapters>,
     pub active_series_detail: Option<i64>,
+    pub active_resume_target: ResumeTarget,
+    pub detail_back_label: String,
     pub search_query: String,
     pub sort_by: LibrarySort,
     pub is_scanning: bool,
@@ -114,6 +122,7 @@ pub struct Library {
     pub cursor_position: Point,
     pub active_context_menu: Option<ContextMenuState>,
     pub pending_delete: Option<PendingDelete>,
+    pub error_message: Option<String>,
     pub window_size: iced::Size,
 }
 
@@ -138,6 +147,8 @@ impl Library {
             books: Vec::new(),
             series_list,
             active_series_detail: None,
+            active_resume_target: ResumeTarget::Unavailable,
+            detail_back_label: "Back to Library".to_string(),
             search_query: String::new(),
             sort_by: LibrarySort::Recent,
             is_scanning: false,
@@ -150,6 +161,7 @@ impl Library {
             cursor_position: Point::ORIGIN,
             active_context_menu: None,
             pending_delete: None,
+            error_message: None,
             window_size: iced::Size::new(1320.0, 860.0),
         }
     }
@@ -181,6 +193,29 @@ impl Library {
                 self.active_series_detail = None;
             }
         }
+        self.refresh_active_resume_target();
+    }
+
+    /// Recomputes `active_resume_target` from SQLite progress for the currently opened series detail.
+    pub fn refresh_active_resume_target(&mut self) {
+        let Some(series_id) = self.active_series_detail else {
+            self.active_resume_target = ResumeTarget::Unavailable;
+            return;
+        };
+        let Some(series) = self
+            .series_list
+            .iter()
+            .find(|s| s.series.id == Some(series_id))
+        else {
+            self.active_resume_target = ResumeTarget::Unavailable;
+            return;
+        };
+        let last_read = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_last_read_local_chapter(series_id).ok().flatten());
+        self.active_resume_target =
+            db::resolve_local_resume_target(&series.chapters, last_read.as_ref());
     }
 
     /// Returns filtered and sorted books based on search query, filter switch, and sort order.
@@ -189,7 +224,7 @@ impl Library {
             .books
             .iter()
             .filter(|b| {
-                if self.to_read_only && b.progress_percent >= 1.0 {
+                if self.to_read_only && crate::types::is_progress_completed(b.progress_percent) {
                     return false;
                 }
                 if self.search_query.trim().is_empty() {
@@ -295,13 +330,17 @@ impl Library {
             }
             LibraryMessage::SeriesSelected(id) => {
                 self.active_series_detail = Some(id);
+                self.refresh_active_resume_target();
                 Task::none()
             }
             LibraryMessage::BackToSeriesGrid => {
                 self.active_series_detail = None;
+                self.active_resume_target = ResumeTarget::Unavailable;
+                self.detail_back_label = "Back to Library".to_string();
                 Task::none()
             }
-            LibraryMessage::ReadDbChapter(_) => {
+            LibraryMessage::ReadDbChapter(_)
+            | LibraryMessage::ResumeOrReadSeries { .. } => {
                 // Handled by main application router
                 Task::none()
             }
@@ -367,7 +406,7 @@ impl Library {
                 async {
                     let handle = rfd::AsyncFileDialog::new()
                         .set_title("Open Manga or Comic Book")
-                        .add_filter("Manga & E-Books", &["cbz", "epub", "zip"])
+                        .add_filter("Manga & E-Books", &["cbz", "cbr", "rar", "pdf", "epub", "zip"])
                         .pick_file()
                         .await;
                     handle.map(|h| h.path().to_path_buf())
@@ -376,7 +415,10 @@ impl Library {
             ),
             LibraryMessage::FileSelected(Some(path)) => {
                 if let Some(format) = BookFormat::from_path(&path) {
-                    if !matches!(format, BookFormat::Cbz | BookFormat::Epub) {
+                    if !matches!(
+                        format,
+                        BookFormat::Cbz | BookFormat::Cbr | BookFormat::Pdf | BookFormat::Epub
+                    ) {
                         return Task::none();
                     }
                     let meta = BookMetadata::new(path.clone(), format);
@@ -493,89 +535,155 @@ impl Library {
                 self.pending_delete = None;
                 Task::none()
             }
+            LibraryMessage::DismissError => {
+                self.error_message = None;
+                Task::none()
+            }
             LibraryMessage::ConfirmDelete => {
                 if let Some(pending) = self.pending_delete.take() {
                     self.active_context_menu = None;
                     self.selected_book = None;
                     self.hovered_book = None;
+                    self.error_message = None;
 
                     match pending {
-                        PendingDelete::SeriesFromDisk { series_id, title: _ } => {
-                            // Capture cached cover path from in-memory state and drop UI handles first
+                        PendingDelete::SeriesFromDisk { series_id, title } => {
+                            // Capture cached cover path from in-memory state first
                             let cached_cover = self
                                 .series_list
                                 .iter()
                                 .find(|s| s.series.id == Some(series_id))
                                 .and_then(|s| s.series.cover_path.clone());
 
-                            self.series_list.retain(|s| s.series.id != Some(series_id));
-                            if self.active_series_detail == Some(series_id) {
-                                self.active_series_detail = None;
-                            }
-
                             if let Some(ref db) = self.db {
                                 if let Ok(chapters) = db.get_series_chapters(series_id) {
                                     let mut series_dir: Option<PathBuf> = None;
+                                    let mut deleted_chapter_ids = Vec::new();
+                                    let mut failed_deletions: Vec<(PathBuf, std::io::Error)> =
+                                        Vec::new();
+
                                     for ch in &chapters {
                                         if series_dir.is_none() {
-                                            series_dir = ch.file_path.parent().map(Path::to_path_buf);
+                                            series_dir =
+                                                ch.file_path.parent().map(Path::to_path_buf);
                                         }
-                                        let _ = std::fs::remove_file(&ch.file_path);
-                                    }
-                                    if let Some(dir) = series_dir {
-                                        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                                        if !is_generic_root_folder(dir_name)
-                                            && dir.exists()
-                                            && is_solstice_managed_dir(&dir, db)
-                                        {
-                                            let has_other_files = std::fs::read_dir(&dir)
-                                                .map(|entries| {
-                                                    entries.filter_map(|e| e.ok()).any(|entry| {
-                                                        let name = entry
-                                                            .file_name()
-                                                            .to_string_lossy()
-                                                            .to_ascii_lowercase();
-                                                        name != "cover.jpg" && name != "cover.png"
-                                                    })
-                                                })
-                                                .unwrap_or(true);
-                                            if !has_other_files {
-                                                let _ = std::fs::remove_file(dir.join("cover.jpg"));
-                                                let _ = std::fs::remove_file(dir.join("cover.png"));
-                                                let _ = std::fs::remove_dir(&dir);
+                                        match remove_file_or_missing(&ch.file_path) {
+                                            Ok(()) => {
+                                                if let Some(ch_id) = ch.id {
+                                                    deleted_chapter_ids.push(ch_id);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                failed_deletions
+                                                    .push((ch.file_path.clone(), err));
                                             }
                                         }
                                     }
-                                    if let Some(ref cp) = cached_cover {
-                                        if cp.starts_with(db.covers_dir()) {
-                                            let _ = std::fs::remove_file(cp);
-                                        }
-                                    }
-                                    let _ = std::fs::remove_file(db.covers_dir().join(format!("{series_id}.png")));
-                                    let _ = std::fs::remove_file(db.covers_dir().join(format!("{series_id}.jpg")));
 
-                                    let _ = db.remove_series(series_id);
+                                    if failed_deletions.is_empty() {
+                                        if let Some(dir) = series_dir {
+                                            let dir_name = dir
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("");
+                                            if !is_generic_root_folder(dir_name)
+                                                && dir.exists()
+                                                && is_solstice_managed_dir(&dir, db)
+                                            {
+                                                let has_other_files = std::fs::read_dir(&dir)
+                                                    .map(|entries| {
+                                                        entries.filter_map(|e| e.ok()).any(|entry| {
+                                                            let name = entry
+                                                                .file_name()
+                                                                .to_string_lossy()
+                                                                .to_ascii_lowercase();
+                                                            name != "cover.jpg"
+                                                                && name != "cover.png"
+                                                        })
+                                                    })
+                                                    .unwrap_or(true);
+                                                if !has_other_files {
+                                                    let _ =
+                                                        std::fs::remove_file(dir.join("cover.jpg"));
+                                                    let _ =
+                                                        std::fs::remove_file(dir.join("cover.png"));
+                                                    let _ = std::fs::remove_dir(&dir);
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref cp) = cached_cover {
+                                            if cp.starts_with(db.covers_dir()) {
+                                                let _ = std::fs::remove_file(cp);
+                                            }
+                                        }
+                                        let _ = std::fs::remove_file(
+                                            db.covers_dir().join(format!("{series_id}.png")),
+                                        );
+                                        let _ = std::fs::remove_file(
+                                            db.covers_dir().join(format!("{series_id}.jpg")),
+                                        );
+
+                                        self.series_list
+                                            .retain(|s| s.series.id != Some(series_id));
+                                        if self.active_series_detail == Some(series_id) {
+                                            self.active_series_detail = None;
+                                        }
+                                        let _ = db.remove_series(series_id);
+                                    } else {
+                                        for ch_id in deleted_chapter_ids {
+                                            let _ = db.delete_chapter(ch_id);
+                                        }
+                                        let first_detail = failed_deletions
+                                            .first()
+                                            .map(|(p, e)| format!("{}: {}", p.display(), e))
+                                            .unwrap_or_default();
+                                        self.error_message = Some(format!(
+                                            "Could not delete {} file(s) for \"{}\" (kept in library): {}",
+                                            failed_deletions.len(),
+                                            title,
+                                            first_detail
+                                        ));
+                                    }
+                                }
+                            } else {
+                                self.series_list.retain(|s| s.series.id != Some(series_id));
+                                if self.active_series_detail == Some(series_id) {
+                                    self.active_series_detail = None;
                                 }
                             }
                             self.refresh();
                         }
-                        PendingDelete::Chapter { chapter_id, title: _, file_path } => {
-                            // Remove immediately from active in-memory state
-                            for s in &mut self.series_list {
-                                s.chapters.retain(|c| c.id != Some(chapter_id));
-                            }
-                            self.series_list.retain(|s| !s.chapters.is_empty());
-                            self.books.retain(|b| b.path != file_path);
-
-                            let _ = std::fs::remove_file(&file_path);
-                            if let Some(ref db) = self.db {
-                                if let Ok(Some(s_id)) = db.delete_chapter(chapter_id) {
-                                    if self.active_series_detail == Some(s_id) {
-                                        self.active_series_detail = None;
+                        PendingDelete::Chapter {
+                            chapter_id,
+                            title,
+                            file_path,
+                        } => {
+                            match remove_file_or_missing(&file_path) {
+                                Ok(()) => {
+                                    for s in &mut self.series_list {
+                                        s.chapters.retain(|c| c.id != Some(chapter_id));
                                     }
+                                    self.series_list.retain(|s| !s.chapters.is_empty());
+                                    self.books.retain(|b| b.path != file_path);
+
+                                    if let Some(ref db) = self.db {
+                                        if let Ok(Some(s_id)) = db.delete_chapter(chapter_id) {
+                                            if self.active_series_detail == Some(s_id) {
+                                                self.active_series_detail = None;
+                                            }
+                                        }
+                                    }
+                                    self.refresh();
+                                }
+                                Err(err) => {
+                                    self.error_message = Some(format!(
+                                        "Could not delete \"{}\" ({}): {}",
+                                        title,
+                                        file_path.display(),
+                                        err
+                                    ));
                                 }
                             }
-                            self.refresh();
                         }
                     }
                 }
@@ -586,6 +694,7 @@ impl Library {
                 match action {
                     ContextMenuAction::OpenSeries(s_id) => {
                         self.active_series_detail = Some(s_id);
+                        self.refresh_active_resume_target();
                         Task::none()
                     }
                     ContextMenuAction::ToggleFavorite(s_id) => {
@@ -666,7 +775,7 @@ impl Library {
     // ========================================================================
 
     pub fn view(&self) -> Element<'_, LibraryMessage> {
-        let base_view = if let Some(series_id) = self.active_series_detail {
+        let content_view = if let Some(series_id) = self.active_series_detail {
             if let Some(series) = self.series_list.iter().find(|s| s.series.id == Some(series_id)) {
                 self.render_series_detail_view(series)
             } else {
@@ -674,6 +783,58 @@ impl Library {
             }
         } else {
             self.render_grid_view()
+        };
+
+        let base_view: Element<'_, LibraryMessage> = if let Some(ref msg) = self.error_message {
+            let banner = container(
+                row![
+                    icons::icon_info_colored(15.0, theme::from_hex(0xFCA5A5)),
+                    text(msg.as_str())
+                        .size(12)
+                        .color(theme::from_hex(0xFEE2E2)),
+                    Space::with_width(Length::Fill),
+                    button(text("Dismiss").size(12))
+                        .style(theme::danger_button)
+                        .padding([4, 10])
+                        .on_press(LibraryMessage::DismissError),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 14])
+            .style(|_t| container::Style {
+                background: Some(Background::Color(theme::from_hex_alpha(0xEF4444, 0.18))),
+                border: Border {
+                    color: theme::from_hex_alpha(0xEF4444, 0.55),
+                    width: 1.0,
+                    radius: iced::border::Radius::from(theme::RADIUS_BUTTON),
+                },
+                text_color: Some(theme::TEXT_PRIMARY),
+                shadow: iced::Shadow::default(),
+            });
+
+            container(
+                column![
+                    container(banner).padding(iced::Padding {
+                        top: 10.0,
+                        bottom: 0.0,
+                        left: 16.0,
+                        right: 16.0,
+                    }),
+                    container(content_view)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::deep_container)
+            .into()
+        } else {
+            content_view
         };
 
         let mut layers = vec![base_view];
@@ -808,7 +969,9 @@ impl Library {
         let back_btn = button(
             row![
                 icons::icon_arrow_left_colored(14.0, theme::ICON_LAVENDER),
-                text("Back to Library").size(12).color(theme::TEXT_PRIMARY),
+                text(self.detail_back_label.as_str())
+                    .size(12)
+                    .color(theme::TEXT_PRIMARY),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -860,6 +1023,48 @@ impl Library {
             });
 
         let s_id = series.series.id.unwrap_or(0);
+        let resume_target = if self.active_series_detail == series.series.id
+            && (!matches!(self.active_resume_target, ResumeTarget::Unavailable)
+                || series.chapters.is_empty())
+        {
+            self.active_resume_target.clone()
+        } else {
+            db::resolve_local_resume_target(&series.chapters, None)
+        };
+
+        let read_resume_btn = if let Some((chapter_index, start_page)) = resume_target.target() {
+            button(
+                row![
+                    icons::icon_play_colored(13.0, iced::Color::WHITE),
+                    text(resume_target.label().to_string())
+                        .size(12)
+                        .color(iced::Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::primary_button)
+            .padding([7, 16])
+            .on_press(LibraryMessage::ResumeOrReadSeries {
+                series_id: s_id,
+                chapter_index,
+                start_page,
+            })
+        } else {
+            button(
+                row![
+                    icons::icon_play_colored(13.0, theme::TEXT_MUTED),
+                    text(resume_target.label().to_string())
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::celestial_button)
+            .padding([7, 16])
+        };
+
         let fav_btn = button(
             row![
                 icons::icon_heart_colored(
@@ -886,36 +1091,35 @@ impl Library {
         } else {
             theme::ghost_button
         })
-        .padding([6, 12])
+        .padding([7, 14])
         .on_press(LibraryMessage::ToggleSeriesFavorite(s_id));
+
+        let chapter_count_badge = container(
+            text(format!("{} Chapters", series.chapters.len()))
+                .size(11)
+                .color(iced::Color::WHITE),
+        )
+        .padding([3, 8])
+        .style(|_t| container::Style {
+            background: Some(Background::Color(theme::ACCENT_PURPLE)),
+            border: Border {
+                color: theme::BORDER_VIOLET_BRIGHT,
+                width: 1.0,
+                radius: iced::border::Radius::from(theme::RADIUS_BADGE),
+            },
+            text_color: Some(iced::Color::WHITE),
+            shadow: iced::Shadow::default(),
+        });
 
         let hero_details = column![
             text(&series.series.title)
                 .size(22)
                 .color(theme::TEXT_PRIMARY),
-            Space::with_height(Length::Fixed(4.0)),
-            row![
-                container(
-                    text(format!("{} Chapters", series.chapters.len()))
-                        .size(11)
-                        .color(iced::Color::WHITE),
-                )
-                .padding([3, 8])
-                .style(|_t| container::Style {
-                    background: Some(Background::Color(theme::ACCENT_PURPLE)),
-                    border: Border {
-                        color: theme::BORDER_VIOLET_BRIGHT,
-                        width: 1.0,
-                        radius: iced::border::Radius::from(theme::RADIUS_BADGE),
-                    },
-                    text_color: Some(iced::Color::WHITE),
-                    shadow: iced::Shadow::default(),
-                }),
-                Space::with_width(Length::Fixed(12.0)),
-                fav_btn,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            chapter_count_badge,
+            Space::with_height(Length::Fixed(2.0)),
+            row![read_resume_btn, fav_btn]
+                .spacing(10)
+                .align_y(Alignment::Center),
         ]
         .spacing(8);
 
@@ -946,7 +1150,7 @@ impl Library {
                 .center_x(Length::Fill),
             );
         } else {
-            for ch in &series.chapters {
+            for (idx, ch) in series.chapters.iter().enumerate() {
                 let status_label = if ch.is_read {
                     text("Completed").size(11).color(theme::ACCENT_LAVENDER)
                 } else if ch.current_page > 0 {
@@ -963,6 +1167,14 @@ impl Library {
                     format!("Chapter {}", ch.chapter_number)
                 } else {
                     ch.title.clone()
+                };
+
+                let is_resume_row = resume_target.target_chapter_index() == Some(idx)
+                    && resume_target.is_resume();
+                let row_border = if is_resume_row {
+                    theme::BORDER_ACTIVE
+                } else {
+                    theme::BORDER_SUBTLE
                 };
 
                 let ch_row = container(
@@ -1001,7 +1213,16 @@ impl Library {
                     .width(Length::Fill),
                 )
                 .padding([10, 14])
-                .style(theme::card_container);
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(theme::BG_CARD)),
+                    border: Border {
+                        color: row_border,
+                        width: 1.0,
+                        radius: iced::border::Radius::from(theme::RADIUS_BUTTON),
+                    },
+                    text_color: Some(theme::TEXT_PRIMARY),
+                    shadow: iced::Shadow::default(),
+                });
 
                 let interactive_ch_row = mouse_area(ch_row)
                     .on_right_press(LibraryMessage::ShowChapterContextMenu(ch.clone()));
@@ -1185,7 +1406,7 @@ fn render_empty_state<'a>(is_search: bool, query: &str) -> Element<'a, LibraryMe
         (
             icons::icon_sparkles(40.0),
             "Your Solstice Library is Empty".to_string(),
-            "Add a folder of manga or comic files (.cbz, .epub) to begin".to_string(),
+            "Add a folder of manga or comic files (.cbz, .cbr, .rar, .pdf, .epub) to begin".to_string(),
         )
     };
 
@@ -1453,6 +1674,15 @@ fn extract_or_find_series_cover(
     None
 }
 
+/// Removes a file from disk, treating `ErrorKind::NotFound` as already removed.
+fn remove_file_or_missing(path: &Path) -> Result<(), std::io::Error> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[allow(dead_code)]
 fn sanitize_filename(name: &str) -> String {
     name.chars()
@@ -1470,7 +1700,10 @@ pub fn scan_directory(dir: &Path) -> Vec<BookMetadata> {
         if entry.file_type().is_file() {
             let path = entry.into_path();
             if let Some(format) = BookFormat::from_path(&path) {
-                if matches!(format, BookFormat::Cbz | BookFormat::Epub) {
+                if matches!(
+                    format,
+                    BookFormat::Cbz | BookFormat::Cbr | BookFormat::Pdf | BookFormat::Epub
+                ) {
                     found.push(BookMetadata::new(path, format));
                 }
             }
@@ -1506,7 +1739,7 @@ pub fn scan_and_persist_directory(dir: &Path, db: Option<Database>) -> Vec<BookM
                     file_path: book.path.clone(),
                     page_count: book.total_pages,
                     current_page: book.last_page,
-                    is_read: book.progress_percent >= 1.0,
+                    is_read: crate::types::is_progress_completed(book.progress_percent),
                 };
                 let _ = database.insert_or_update_chapter(&db_ch);
             }
@@ -1561,5 +1794,215 @@ mod tests {
         assert!(is_solstice_managed_dir(&managed_series, &db));
         assert!(!is_solstice_managed_dir(managed_tmp.path(), &db));
         assert!(!is_solstice_managed_dir(&user_series, &db));
+    }
+
+    #[test]
+    fn to_read_only_filter_uses_0_to_100_progress_scale() {
+        let mut library = Library::new(None);
+        library.to_read_only = true;
+
+        let mut half_read = BookMetadata::new(PathBuf::from("half.cbz"), BookFormat::Cbz);
+        half_read.title = "Half Read".to_string();
+        half_read.progress_percent = 50.0;
+
+        let mut almost_done = BookMetadata::new(PathBuf::from("almost.cbz"), BookFormat::Cbz);
+        almost_done.title = "Almost Done".to_string();
+        almost_done.progress_percent = 99.9;
+
+        let mut completed = BookMetadata::new(PathBuf::from("done.cbz"), BookFormat::Cbz);
+        completed.title = "Completed".to_string();
+        completed.progress_percent = 100.0;
+
+        library.books = vec![half_read, almost_done, completed];
+
+        let filtered_titles: Vec<&str> = library
+            .filtered_books()
+            .into_iter()
+            .map(|b| b.title.as_str())
+            .collect();
+        assert!(filtered_titles.contains(&"Half Read"));
+        assert!(filtered_titles.contains(&"Almost Done"));
+        assert!(!filtered_titles.contains(&"Completed"));
+    }
+
+    #[test]
+    fn context_menu_open_series_refreshes_active_resume_target() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let series_id = db
+            .get_or_create_series("Test Series", None, None)
+            .expect("create series");
+        let ch1_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id,
+                title: "Chapter 1".to_string(),
+                chapter_number: 1.0,
+                file_path: PathBuf::from("test_series/ch1.cbz"),
+                page_count: 20,
+                current_page: 0,
+                is_read: false,
+            })
+            .expect("insert ch1");
+        db.update_chapter_progress(ch1_id, 5, 20)
+            .expect("update progress");
+
+        let mut library = Library::new(Some(db));
+        assert!(matches!(
+            library.active_resume_target,
+            ResumeTarget::Unavailable
+        ));
+
+        let _ = library.update(LibraryMessage::ContextMenuAction(
+            ContextMenuAction::OpenSeries(series_id),
+        ));
+
+        assert_eq!(library.active_series_detail, Some(series_id));
+        assert!(library.active_resume_target.is_resume());
+        assert_eq!(library.active_resume_target.target(), Some((0, 5)));
+    }
+
+    #[test]
+    fn confirm_delete_chapter_preserves_db_record_when_file_removal_fails_and_allows_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // A directory path reliably fails std::fs::remove_file with a non-NotFound error across platforms
+        let unremovable_path = tmp.path().join("locked_or_dir");
+        std::fs::create_dir_all(&unremovable_path).expect("create dir");
+        let missing_path = tmp.path().join("already_missing.cbz");
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let series_id = db
+            .get_or_create_series("Delete Test", None, None)
+            .expect("create series");
+        let locked_ch_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id,
+                title: "Locked Ch".to_string(),
+                chapter_number: 1.0,
+                file_path: unremovable_path.clone(),
+                page_count: 10,
+                current_page: 0,
+                is_read: false,
+            })
+            .expect("insert locked chapter");
+        let missing_ch_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id,
+                title: "Missing Ch".to_string(),
+                chapter_number: 2.0,
+                file_path: missing_path.clone(),
+                page_count: 10,
+                current_page: 0,
+                is_read: false,
+            })
+            .expect("insert missing chapter");
+
+        let mut library = Library::new(Some(db.clone()));
+
+        // Failed file deletion must keep DB record and surface error
+        library.pending_delete = Some(PendingDelete::Chapter {
+            chapter_id: locked_ch_id,
+            title: "Chapter 1".to_string(),
+            file_path: unremovable_path,
+        });
+        let _ = library.update(LibraryMessage::ConfirmDelete);
+
+        assert!(library.error_message.is_some());
+        let chapters_after_fail = db.get_series_chapters(series_id).expect("list chapters");
+        assert_eq!(chapters_after_fail.len(), 2);
+        assert!(chapters_after_fail.iter().any(|c| c.id == Some(locked_ch_id)));
+
+        // Already-missing file (NotFound) should cleanly remove the DB record and clear error
+        library.pending_delete = Some(PendingDelete::Chapter {
+            chapter_id: missing_ch_id,
+            title: "Chapter 2".to_string(),
+            file_path: missing_path,
+        });
+        let _ = library.update(LibraryMessage::ConfirmDelete);
+
+        assert!(library.error_message.is_none());
+        let chapters_after_missing = db.get_series_chapters(series_id).expect("list chapters");
+        assert_eq!(chapters_after_missing.len(), 1);
+        assert_eq!(chapters_after_missing[0].id, Some(locked_ch_id));
+    }
+
+    #[test]
+    fn confirm_delete_series_keeps_failed_chapter_and_series_in_db() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let deletable_file = tmp.path().join("ch1.cbz");
+        std::fs::write(&deletable_file, b"dummy").expect("write ch1");
+        let unremovable_path = tmp.path().join("ch2_dir");
+        std::fs::create_dir_all(&unremovable_path).expect("create ch2 dir");
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let series_id = db
+            .get_or_create_series("Partial Delete Series", None, None)
+            .expect("create series");
+        let ch1_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id,
+                title: "Chapter 1".to_string(),
+                chapter_number: 1.0,
+                file_path: deletable_file.clone(),
+                page_count: 10,
+                current_page: 0,
+                is_read: false,
+            })
+            .expect("insert ch1");
+        let ch2_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id,
+                title: "Chapter 2".to_string(),
+                chapter_number: 2.0,
+                file_path: unremovable_path,
+                page_count: 10,
+                current_page: 0,
+                is_read: false,
+            })
+            .expect("insert ch2");
+
+        let mut library = Library::new(Some(db.clone()));
+        library.pending_delete = Some(PendingDelete::SeriesFromDisk {
+            series_id,
+            title: "Partial Delete Series".to_string(),
+        });
+        let _ = library.update(LibraryMessage::ConfirmDelete);
+
+        assert!(!deletable_file.exists(), "ch1 file should be deleted");
+        assert!(library.error_message.is_some());
+
+        let remaining = db.get_series_chapters(series_id).expect("remaining chapters");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, Some(ch2_id));
+        assert!(!remaining.iter().any(|c| c.id == Some(ch1_id)));
+        assert!(db.get_series_by_id(series_id).expect("series query").is_some());
+    }
+
+    #[test]
+    fn scan_directory_discovers_cbz_cbr_rar_pdf_epub_and_ignores_txt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let files = [
+            "a.cbz",
+            "b.cbr",
+            "c.rar",
+            "d.pdf",
+            "e.epub",
+            "notes.txt",
+        ];
+        for name in &files {
+            std::fs::write(tmp.path().join(name), b"test").expect("write sample file");
+        }
+
+        let scanned = scan_directory(tmp.path());
+        let mut names: Vec<String> = scanned
+            .iter()
+            .filter_map(|b| b.path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .collect();
+        names.sort();
+
+        assert_eq!(names, vec!["a.cbz", "b.cbr", "c.rar", "d.pdf", "e.epub"]);
     }
 }

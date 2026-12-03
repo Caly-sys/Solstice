@@ -506,14 +506,15 @@ impl BrowseView {
                 items,
                 total,
             } => {
-                let received_empty = items.is_empty();
+                let raw_count = items.len();
+                let received_empty = raw_count == 0;
                 self.is_loading = false;
                 self.error_message = None;
                 self.catalog_total = total;
 
                 if offset == 0 {
-                    let mut seen = HashSet::with_capacity(items.len());
-                    let mut deduped = Vec::with_capacity(items.len());
+                    let mut seen = HashSet::with_capacity(raw_count);
+                    let mut deduped = Vec::with_capacity(raw_count);
                     for item in items {
                         if seen.insert(item.id.clone()) {
                             deduped.push(item);
@@ -537,8 +538,13 @@ impl BrowseView {
                     ..
                 } = &mut self.mode
                 {
-                    *mode_offset = self.catalog_items.len();
-                    *has_more = self.catalog_items.len() < total && !received_empty;
+                    let next_offset = if offset == 0 {
+                        raw_count
+                    } else {
+                        offset.saturating_add(raw_count)
+                    };
+                    *mode_offset = next_offset;
+                    *has_more = next_offset < total && !received_empty;
                     *is_loading_more = false;
                 }
                 Task::none()
@@ -1699,15 +1705,15 @@ mod tests {
         let mut view = BrowseView::default();
         enter_catalog_grid(&mut view);
 
-        // Page 1 (offset 0): 3 unique items out of total 5
+        // Page 1 (offset 0): 3 unique items out of total 7
         let _ = view.update(BrowseMessage::CatalogPageLoaded {
             offset: 0,
             items: vec![sample_manga("a"), sample_manga("b"), sample_manga("c")],
-            total: 5,
+            total: 7,
         });
 
         assert_eq!(view.catalog_items.len(), 3);
-        assert_eq!(view.catalog_total, 5);
+        assert_eq!(view.catalog_total, 7);
         match &view.mode {
             BrowseMode::CatalogGrid {
                 offset,
@@ -1722,11 +1728,11 @@ mod tests {
             _ => panic!("expected CatalogGrid mode"),
         }
 
-        // Page 2 (offset 3): contains duplicate "b" and new "d"
+        // Page 2 (offset 3): 3 raw items containing duplicate "b" and "d" -> advances offset by raw count (3 + 3 = 6)
         let _ = view.update(BrowseMessage::CatalogPageLoaded {
             offset: 3,
             items: vec![sample_manga("b"), sample_manga("d"), sample_manga("d")],
-            total: 5,
+            total: 7,
         });
 
         let ids: Vec<&str> = view.catalog_items.iter().map(|m| m.id.as_str()).collect();
@@ -1738,18 +1744,18 @@ mod tests {
                 is_loading_more,
                 ..
             } => {
-                assert_eq!(*offset, 4);
+                assert_eq!(*offset, 6);
                 assert!(*has_more);
                 assert!(!*is_loading_more);
             }
             _ => panic!("expected CatalogGrid mode"),
         }
 
-        // Page 3 (offset 4): final item "e" reaches total 5
+        // Page 3 (offset 6): final item "e" reaches total 7
         let _ = view.update(BrowseMessage::CatalogPageLoaded {
-            offset: 4,
+            offset: 6,
             items: vec![sample_manga("e")],
-            total: 5,
+            total: 7,
         });
 
         let ids: Vec<&str> = view.catalog_items.iter().map(|m| m.id.as_str()).collect();
@@ -1761,12 +1767,54 @@ mod tests {
                 is_loading_more,
                 ..
             } => {
-                assert_eq!(*offset, 5);
+                assert_eq!(*offset, 7);
                 assert!(!*has_more);
                 assert!(!*is_loading_more);
             }
             _ => panic!("expected CatalogGrid mode"),
         }
+    }
+
+    #[test]
+    fn catalog_pagination_advances_offset_by_raw_page_size_despite_duplicates() {
+        let mut view = BrowseView::default();
+        enter_catalog_grid(&mut view);
+
+        // 24 raw items returned by server, with 4 duplicates -> 20 unique items in catalog_items
+        let mut page1: Vec<MangaItem> = (0..20)
+            .map(|i| sample_manga(&format!("m-{i}")))
+            .collect();
+        for dup in 0..4 {
+            page1.push(sample_manga(&format!("m-{dup}")));
+        }
+        assert_eq!(page1.len(), 24);
+
+        let _ = view.update(BrowseMessage::CatalogPageLoaded {
+            offset: 0,
+            items: page1,
+            total: 48,
+        });
+
+        assert_eq!(view.catalog_items.len(), 20);
+        match &view.mode {
+            BrowseMode::CatalogGrid {
+                offset,
+                has_more,
+                is_loading_more,
+                ..
+            } => {
+                assert_eq!(
+                    *offset, 24,
+                    "offset must advance by raw server count (24), not deduped length (20)"
+                );
+                assert!(*has_more);
+                assert!(!*is_loading_more);
+            }
+            _ => panic!("expected CatalogGrid mode"),
+        }
+
+        let (_, next_request_offset) = view.begin_load_more().expect("should request next page");
+        assert_eq!(next_request_offset, 24);
     }
 
     #[test]

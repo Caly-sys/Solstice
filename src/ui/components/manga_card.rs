@@ -132,7 +132,7 @@ pub fn view_local_card<'a, Message: 'a + Clone + 'static>(
     let count_text = if book.total_pages > 0 {
         format!("{}/{}", book.last_page + 1, book.total_pages)
     } else {
-        format!("{}%", (book.progress_percent * 100.0) as u32)
+        crate::types::format_progress_percent(book.progress_percent)
     };
 
     let progress_badge = container(
@@ -1215,5 +1215,22 @@ mod tests {
         assert_eq!(format_relative_time(Some(&iso_just_now)), "just now");
         assert_eq!(format_relative_time(Some(&iso_2h)), "2h ago");
         assert_eq!(format_relative_time(Some(&iso_3d)), "3d ago");
+    }
+
+    #[test]
+    fn test_local_card_progress_percent_formatting_uses_0_to_100_scale() {
+        assert_eq!(crate::types::format_progress_percent(0.0), "0%");
+        assert_eq!(crate::types::format_progress_percent(50.0), "50%");
+        assert_ne!(crate::types::format_progress_percent(50.0), "5000%");
+        assert_eq!(crate::types::format_progress_percent(100.0), "100%");
+
+        let mut book = BookMetadata::new(
+            std::path::PathBuf::from("sample.cbz"),
+            crate::types::BookFormat::Cbz,
+        );
+        book.id = Some(1);
+        book.total_pages = 0;
+        book.progress_percent = 50.0;
+        let _card: Element<'_, CardMessage> = view_local_card(&book, false, |m| m);
     }
 }

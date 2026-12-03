@@ -49,6 +49,8 @@ Solstice is made possible by open-source libraries and services:
 * [Lucide Icons](https://lucide.dev) — Clean and consistent open-source icon toolkit
 * [rusqlite](https://github.com/rusqlite/rusqlite) — Ergonomic SQLite wrapper for Rust
 * [image-rs](https://github.com/image-rs/image) — Pure Rust imaging library
+* [hayro](https://github.com/LaurenzV/hayro) — Pure Rust PDF rasterizer
+* [unrar-ng](https://crates.io/crates/unrar-ng) — Statically linked UnRAR archive reader (RAR decompression subject to the WinRAR/UnRAR license terms)
 
 ---
 

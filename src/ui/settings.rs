@@ -17,14 +17,14 @@ use crate::types::{CustomSourceConfig, ReadingDirection, SourceAuth, SourceKind}
 use crate::ui::icons;
 use crate::ui::theme;
 
-const DEFAULT_JSON_MANIFEST_TEMPLATE: &str = r#"{
+pub const DEFAULT_JSON_MANIFEST_TEMPLATE: &str = r#"{
   "name": "Custom Catalog",
   "base_url": "https://example.org/api",
   "endpoints": {
     "popular": "/popular?page={page}",
     "search": "/search?q={query}&page={page}",
-    "chapters": "/manga/{id}/chapters",
-    "pages": "/chapters/{id}/pages"
+    "chapters": "/manga/{manga_id}/chapters",
+    "pages": "/chapters/{chapter_id}/pages"
   },
   "selectors": {
     "items_path": "items",
@@ -1403,5 +1403,29 @@ mod tests {
         assert!(!view.custom_sources[0].enabled);
         let _ = view.update(SettingsMessage::DeleteCustomSource("my-suwayomi".into()));
         assert!(view.custom_sources.is_empty());
+    }
+
+    #[test]
+    fn test_default_json_manifest_template_parses_and_uses_valid_placeholders() {
+        let manifest = json_manifest::parse_and_validate_manifest(DEFAULT_JSON_MANIFEST_TEMPLATE)
+            .expect("DEFAULT_JSON_MANIFEST_TEMPLATE should parse cleanly");
+        let chapters = manifest
+            .endpoints
+            .chapters
+            .as_deref()
+            .expect("chapters endpoint should be present");
+        let pages = manifest
+            .endpoints
+            .pages
+            .as_deref()
+            .expect("pages endpoint should be present");
+        assert!(
+            chapters.contains("{manga_id}"),
+            "chapters endpoint must contain {{manga_id}}, got: {chapters}"
+        );
+        assert!(
+            pages.contains("{chapter_id}"),
+            "pages endpoint must contain {{chapter_id}}, got: {pages}"
+        );
     }
 }

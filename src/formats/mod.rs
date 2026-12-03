@@ -58,8 +58,8 @@ pub fn open_book<P: AsRef<Path>>(path: P) -> Result<(Box<dyn BookContainer>, Boo
     let container: Box<dyn BookContainer> = match format {
         BookFormat::Cbz => Box::new(cbz::CbzContainer::open(path_ref)?),
         BookFormat::Epub => Box::new(epub_format::EpubBookContainer::open(path_ref)?),
-        BookFormat::Cbr => anyhow::bail!("CBR/RAR archives are not yet supported — please convert to CBZ"),
-        BookFormat::Pdf => anyhow::bail!("PDF books are not yet supported"),
+        BookFormat::Cbr => Box::new(cbr::CbrContainer::open(path_ref)?),
+        BookFormat::Pdf => Box::new(pdf_format::PdfContainer::open(path_ref)?),
     };
 
     Ok((container, format))
@@ -79,58 +79,46 @@ mod tests {
     }
 
     #[test]
-    fn test_cbr_container_stub_errors() -> Result<()> {
+    fn test_cbr_container_rejects_empty_or_corrupt_files() -> Result<()> {
         let temp = NamedTempFile::new()?;
         let path = temp.path().with_extension("cbr");
         std::fs::copy(temp.path(), &path)?;
 
         match open_book(&path) {
-            Err(e) => assert!(e.to_string().contains("CBR/RAR archives are not yet supported")),
-            Ok(_) => panic!("Expected open_book to reject CBR format"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("CBR") || msg.contains("signature") || msg.contains("RAR"));
+            }
+            Ok(_) => panic!("Expected open_book to reject empty/corrupt CBR file"),
         }
 
-        let container = cbr::CbrContainer::open(&path)?;
-        assert_eq!(container.page_count(), 0);
-        assert!(!container.is_spread(0));
-        assert!(container.toc().is_empty());
-
-        let err_page = container.load_page_bytes(0).unwrap_err().to_string();
-        assert!(err_page.contains("CBR archives require unrar conversion to CBZ; unrar support scheduled for Phase 2"));
-
-        let err_cover = container.load_cover_bytes().unwrap_err().to_string();
-        assert!(err_cover.contains("CBR archives require unrar conversion to CBZ; unrar support scheduled for Phase 2"));
-
-        let err_dim = container.get_page_dimensions(0).unwrap_err().to_string();
-        assert!(err_dim.contains("CBR archives require unrar conversion to CBZ; unrar support scheduled for Phase 2"));
+        let err = cbr::CbrContainer::open(&path)
+            .err()
+            .expect("Expected CbrContainer::open to reject empty file");
+        assert!(!err.to_string().is_empty());
 
         let _ = std::fs::remove_file(path);
         Ok(())
     }
 
     #[test]
-    fn test_pdf_container_stub_errors() -> Result<()> {
+    fn test_pdf_container_rejects_empty_or_corrupt_files() -> Result<()> {
         let temp = NamedTempFile::new()?;
         let path = temp.path().with_extension("pdf");
         std::fs::copy(temp.path(), &path)?;
 
         match open_book(&path) {
-            Err(e) => assert!(e.to_string().contains("PDF books are not yet supported")),
-            Ok(_) => panic!("Expected open_book to reject PDF format"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("PDF") || msg.contains("empty") || msg.contains("Invalid"));
+            }
+            Ok(_) => panic!("Expected open_book to reject empty/corrupt PDF file"),
         }
 
-        let container = pdf_format::PdfContainer::open(&path)?;
-        assert_eq!(container.page_count(), 0);
-        assert!(!container.is_spread(0));
-        assert!(container.toc().is_empty());
-
-        let err_page = container.load_page_bytes(0).unwrap_err().to_string();
-        assert!(err_page.contains("PDF rendering will be available in Phase 2"));
-
-        let err_cover = container.load_cover_bytes().unwrap_err().to_string();
-        assert!(err_cover.contains("PDF rendering will be available in Phase 2"));
-
-        let err_dim = container.get_page_dimensions(0).unwrap_err().to_string();
-        assert!(err_dim.contains("PDF rendering will be available in Phase 2"));
+        let err = pdf_format::PdfContainer::open(&path)
+            .err()
+            .expect("Expected PdfContainer::open to reject empty file");
+        assert!(!err.to_string().is_empty());
 
         let _ = std::fs::remove_file(path);
         Ok(())

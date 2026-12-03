@@ -39,6 +39,7 @@ pub struct BookMetadata {
     pub format: BookFormat,
     pub total_pages: usize,
     pub last_page: usize,
+    /// Reading progress percentage on a `0.0..=100.0` scale.
     pub progress_percent: f32,
     pub cover_path: Option<PathBuf>,
     pub created_at: i64,
@@ -76,6 +77,26 @@ impl BookMetadata {
             unread_count: 0,
         }
     }
+}
+
+/// Computes normalized reading progress on a `0.0..=100.0` percentage scale
+/// from a 0-indexed `last_page` and `total_pages`.
+pub fn compute_progress_percent(last_page: usize, total_pages: usize) -> f32 {
+    if total_pages == 0 {
+        return 0.0;
+    }
+    let pages_seen = last_page.saturating_add(1).min(total_pages);
+    ((pages_seen as f32 / total_pages as f32) * 100.0).clamp(0.0, 100.0)
+}
+
+/// Returns `true` when a `0.0..=100.0` `progress_percent` represents completion.
+pub fn is_progress_completed(progress_percent: f32) -> bool {
+    progress_percent >= 100.0
+}
+
+/// Formats a `0.0..=100.0` `progress_percent` as a whole-number percentage label (e.g. `"50%"`).
+pub fn format_progress_percent(progress_percent: f32) -> String {
+    format!("{}%", progress_percent.clamp(0.0, 100.0).round() as u32)
 }
 
 #[derive(Debug, Clone)]
@@ -590,4 +611,450 @@ pub struct DownloadTask {
     pub total_pages: usize,
     pub downloaded_pages: usize,
     pub status: DownloadStatus,
+}
+
+// ============================================================================
+// READ / RESUME ACTION RESOLUTION
+// ============================================================================
+
+/// Most recently read chapter progress record used to resolve the primary Read/Resume action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReadRecord {
+    pub chapter_id: String,
+    pub chapter_number: String,
+    pub current_page: usize,
+    pub total_pages: usize,
+    pub is_completed: bool,
+}
+
+/// Minimal chapter projection for deterministic Read/Resume target resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvableChapter {
+    pub id: String,
+    pub chapter_number: String,
+    pub readable: bool,
+}
+
+/// Resolved state for the primary Read / Resume CTA button on online and local detail views.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ResumeTarget {
+    ReadFirst {
+        chapter_index: usize,
+        label: String,
+    },
+    ResumePage {
+        chapter_index: usize,
+        page: usize,
+        label: String,
+    },
+    ContinueNext {
+        chapter_index: usize,
+        label: String,
+    },
+    ReadAgain {
+        chapter_index: usize,
+        label: String,
+    },
+    #[default]
+    Unavailable,
+}
+
+impl ResumeTarget {
+    /// Human-readable label shown on the primary CTA button.
+    pub fn label(&self) -> &str {
+        match self {
+            ResumeTarget::ReadFirst { label, .. }
+            | ResumeTarget::ResumePage { label, .. }
+            | ResumeTarget::ContinueNext { label, .. }
+            | ResumeTarget::ReadAgain { label, .. } => label.as_str(),
+            ResumeTarget::Unavailable => "No Readable Chapters",
+        }
+    }
+
+    /// Returns `Some((chapter_index, start_page))` when an actionable chapter is resolved.
+    pub fn target(&self) -> Option<(usize, usize)> {
+        match *self {
+            ResumeTarget::ReadFirst { chapter_index, .. }
+            | ResumeTarget::ContinueNext { chapter_index, .. }
+            | ResumeTarget::ReadAgain { chapter_index, .. } => Some((chapter_index, 0)),
+            ResumeTarget::ResumePage {
+                chapter_index,
+                page,
+                ..
+            } => Some((chapter_index, page)),
+            ResumeTarget::Unavailable => None,
+        }
+    }
+
+    /// Returns the targeted chapter index if any.
+    pub fn target_chapter_index(&self) -> Option<usize> {
+        self.target().map(|(idx, _)| idx)
+    }
+
+    /// Returns `true` when continuing mid-chapter or advancing to the next unread chapter.
+    pub fn is_resume(&self) -> bool {
+        matches!(
+            self,
+            ResumeTarget::ResumePage { .. } | ResumeTarget::ContinueNext { .. }
+        )
+    }
+}
+
+/// Formats a chapter number string for button labels (stripping redundant `.0` suffixes).
+pub fn format_chapter_number_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if n.is_finite() && n >= 0.0 {
+            if n.fract().abs() < 1e-6 {
+                return (n.round() as i64).to_string();
+            }
+            return n.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_chapter_num(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn same_chapter_num(a: &str, b: &str) -> bool {
+    match (parse_chapter_num(a), parse_chapter_num(b)) {
+        (Some(na), Some(nb)) => (na - nb).abs() < 1e-6,
+        _ => {
+            let ta = a.trim();
+            let tb = b.trim();
+            !ta.is_empty() && !tb.is_empty() && ta.eq_ignore_ascii_case(tb)
+        }
+    }
+}
+
+fn read_first_label(ch: &ResolvableChapter) -> String {
+    let num = format_chapter_number_label(&ch.chapter_number);
+    if num.is_empty() {
+        "Read".to_string()
+    } else {
+        format!("Read Ch. {num}")
+    }
+}
+
+fn resume_page_label(ch: &ResolvableChapter, page: usize) -> String {
+    let num = format_chapter_number_label(&ch.chapter_number);
+    if num.is_empty() {
+        format!("Resume · p. {}", page + 1)
+    } else {
+        format!("Resume Ch. {num} · p. {}", page + 1)
+    }
+}
+
+fn continue_next_label(ch: &ResolvableChapter) -> String {
+    let num = format_chapter_number_label(&ch.chapter_number);
+    if num.is_empty() {
+        "Resume Next".to_string()
+    } else {
+        format!("Resume Ch. {num}")
+    }
+}
+
+/// Deterministically resolves the primary Read / Resume target from a chapter list
+/// and the most-recently-read history record (if any).
+pub fn resolve_resume_target(
+    chapters: &[ResolvableChapter],
+    last_read: Option<&LastReadRecord>,
+) -> ResumeTarget {
+    let readable: Vec<(usize, &ResolvableChapter, Option<f64>)> = chapters
+        .iter()
+        .enumerate()
+        .filter(|(_, ch)| ch.readable)
+        .map(|(idx, ch)| (idx, ch, parse_chapter_num(&ch.chapter_number)))
+        .collect();
+
+    if readable.is_empty() {
+        return ResumeTarget::Unavailable;
+    }
+
+    let first_readable = readable
+        .iter()
+        .copied()
+        .min_by(|a, b| match (a.2, b.2) {
+            (Some(na), Some(nb)) => na
+                .partial_cmp(&nb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        })
+        .expect("readable is non-empty");
+
+    let Some(rec) = last_read else {
+        return ResumeTarget::ReadFirst {
+            chapter_index: first_readable.0,
+            label: read_first_label(first_readable.1),
+        };
+    };
+
+    let matched = readable
+        .iter()
+        .copied()
+        .find(|(_, ch, _)| !rec.chapter_id.is_empty() && ch.id == rec.chapter_id)
+        .or_else(|| {
+            readable
+                .iter()
+                .copied()
+                .find(|(_, ch, _)| same_chapter_num(&ch.chapter_number, &rec.chapter_number))
+        });
+
+    let finished =
+        rec.is_completed || (rec.total_pages > 0 && rec.current_page + 1 >= rec.total_pages);
+
+    let find_next_after_num = |cur_n: f64| -> Option<(usize, &ResolvableChapter, Option<f64>)> {
+        readable
+            .iter()
+            .copied()
+            .filter(|(_, _, num)| num.is_some_and(|n| n > cur_n + 1e-6))
+            .min_by(|a, b| {
+                a.2.unwrap_or(f64::MAX)
+                    .partial_cmp(&b.2.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+    };
+
+    match matched {
+        Some((matched_idx, matched_ch, matched_num)) => {
+            if !finished {
+                let page = if rec.total_pages > 0 {
+                    rec.current_page.min(rec.total_pages - 1)
+                } else {
+                    rec.current_page
+                };
+                return ResumeTarget::ResumePage {
+                    chapter_index: matched_idx,
+                    page,
+                    label: resume_page_label(matched_ch, page),
+                };
+            }
+
+            let next_readable = if let Some(cur_n) = matched_num {
+                find_next_after_num(cur_n)
+            } else {
+                let cur_raw = matched_ch.chapter_number.trim();
+                readable
+                    .iter()
+                    .copied()
+                    .find(|(idx, ch, _)| {
+                        *idx > matched_idx
+                            && (cur_raw.is_empty()
+                                || !ch.chapter_number.trim().eq_ignore_ascii_case(cur_raw))
+                    })
+            };
+
+            if let Some((next_idx, next_ch, _)) = next_readable {
+                ResumeTarget::ContinueNext {
+                    chapter_index: next_idx,
+                    label: continue_next_label(next_ch),
+                }
+            } else {
+                ResumeTarget::ReadAgain {
+                    chapter_index: first_readable.0,
+                    label: "Read Again".to_string(),
+                }
+            }
+        }
+        None => {
+            if finished {
+                if let Some(cur_n) = parse_chapter_num(&rec.chapter_number) {
+                    if let Some((next_idx, next_ch, _)) = find_next_after_num(cur_n) {
+                        return ResumeTarget::ContinueNext {
+                            chapter_index: next_idx,
+                            label: continue_next_label(next_ch),
+                        };
+                    }
+                }
+            }
+            ResumeTarget::ReadFirst {
+                chapter_index: first_readable.0,
+                label: read_first_label(first_readable.1),
+            }
+        }
+    }
+}
+
+/// Convenience resolver for online chapter lists (`external_url` chapters are skipped).
+pub fn resolve_online_resume_target(
+    chapters: &[ChapterItem],
+    last_read: Option<&LastReadRecord>,
+) -> ResumeTarget {
+    let projected: Vec<ResolvableChapter> = chapters
+        .iter()
+        .map(|ch| ResolvableChapter {
+            id: ch.id.clone(),
+            chapter_number: ch.chapter_number.clone(),
+            readable: ch
+                .external_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty()),
+        })
+        .collect();
+    resolve_resume_target(&projected, last_read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(id: &str, num: &str, readable: bool) -> ResolvableChapter {
+        ResolvableChapter {
+            id: id.to_string(),
+            chapter_number: num.to_string(),
+            readable,
+        }
+    }
+
+    #[test]
+    fn test_resolve_unread_skips_leading_external_chapters() {
+        let chapters = vec![
+            ch("ext-1", "1", false),
+            ch("ch-2", "2", true),
+            ch("ch-3", "3", true),
+        ];
+
+        let target = resolve_resume_target(&chapters, None);
+        assert_eq!(
+            target,
+            ResumeTarget::ReadFirst {
+                chapter_index: 1,
+                label: "Read Ch. 2".to_string(),
+            }
+        );
+        assert_eq!(target.target(), Some((1, 0)));
+    }
+
+    #[test]
+    fn test_resolve_partial_matches_exact_chapter_id_with_duplicate_numbers() {
+        let chapters = vec![
+            ch("grp-a-1", "1", true),
+            ch("grp-b-1", "1", true),
+            ch("ch-2", "2", true),
+        ];
+        let last = LastReadRecord {
+            chapter_id: "grp-b-1".to_string(),
+            chapter_number: "1".to_string(),
+            current_page: 6,
+            total_pages: 20,
+            is_completed: false,
+        };
+
+        let target = resolve_resume_target(&chapters, Some(&last));
+        assert_eq!(
+            target,
+            ResumeTarget::ResumePage {
+                chapter_index: 1,
+                page: 6,
+                label: "Resume Ch. 1 · p. 7".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_completed_skips_duplicate_scanlations_and_external() {
+        let chapters = vec![
+            ch("grp-a-1", "1", true),
+            ch("grp-b-1", "1", true),
+            ch("ext-2", "2", false),
+            ch("ch-3", "3", true),
+        ];
+        let last = LastReadRecord {
+            chapter_id: "grp-a-1".to_string(),
+            chapter_number: "1".to_string(),
+            current_page: 19,
+            total_pages: 20,
+            is_completed: true,
+        };
+
+        let target = resolve_resume_target(&chapters, Some(&last));
+        assert_eq!(
+            target,
+            ResumeTarget::ContinueNext {
+                chapter_index: 3,
+                label: "Resume Ch. 3".to_string(),
+            }
+        );
+        assert_eq!(target.target(), Some((3, 0)));
+    }
+
+    #[test]
+    fn test_resolve_completed_final_chapter_returns_read_again() {
+        let chapters = vec![
+            ch("ext-0", "0", false),
+            ch("ch-1", "1", true),
+            ch("ch-2", "2", true),
+        ];
+        let last = LastReadRecord {
+            chapter_id: "ch-2".to_string(),
+            chapter_number: "2".to_string(),
+            current_page: 24,
+            total_pages: 25,
+            is_completed: true,
+        };
+
+        let target = resolve_resume_target(&chapters, Some(&last));
+        assert_eq!(
+            target,
+            ResumeTarget::ReadAgain {
+                chapter_index: 1,
+                label: "Read Again".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_rereading_earlier_chapter_resumes_most_recent() {
+        let chapters = vec![
+            ch("ch-1", "1", true),
+            ch("ch-2", "2", true),
+            ch("ch-3", "3", true),
+        ];
+        // User finished Ch. 3 previously, then went back to re-read Ch. 1 and stopped at page 4
+        let most_recent = LastReadRecord {
+            chapter_id: "ch-1".to_string(),
+            chapter_number: "1".to_string(),
+            current_page: 4,
+            total_pages: 22,
+            is_completed: false,
+        };
+
+        let target = resolve_resume_target(&chapters, Some(&most_recent));
+        assert_eq!(
+            target,
+            ResumeTarget::ResumePage {
+                chapter_index: 0,
+                page: 4,
+                label: "Resume Ch. 1 · p. 5".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_all_external_or_empty_returns_unavailable() {
+        let empty: Vec<ResolvableChapter> = Vec::new();
+        assert_eq!(
+            resolve_resume_target(&empty, None),
+            ResumeTarget::Unavailable
+        );
+
+        let all_ext = vec![ch("ext-1", "1", false), ch("ext-2", "2", false)];
+        let target = resolve_resume_target(&all_ext, None);
+        assert_eq!(target, ResumeTarget::Unavailable);
+        assert_eq!(target.label(), "No Readable Chapters");
+        assert_eq!(target.target(), None);
+    }
 }

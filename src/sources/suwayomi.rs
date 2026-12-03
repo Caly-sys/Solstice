@@ -9,7 +9,9 @@ use anyhow::Result;
 use serde::Deserialize;
 
 use super::{
-    apply_headers, resolve_relative_url, sanitize_error_text, validate_source_url, MangaSource,
+    apply_headers, filter_headers_for_url, read_bounded_text, resolve_relative_url,
+    same_origin_redirect_policy, sanitize_error_text, validate_source_url, MangaSource,
+    MAX_CHAPTER_PAGES, MAX_FEED_RESPONSE_BYTES,
 };
 use crate::types::{
     CatalogFilter, CatalogSort, ChapterItem, CustomSourceConfig, MangaDetail, MangaItem,
@@ -31,11 +33,13 @@ pub struct SuwayomiSource {
 impl SuwayomiSource {
     pub fn new(config: &CustomSourceConfig) -> Result<Self> {
         let base_url = validate_source_url(&config.base_url)?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .timeout(REQUEST_TIMEOUT);
+        if !matches!(config.auth, SourceAuth::None) {
+            builder = builder.redirect(same_origin_redirect_policy());
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
 
         Ok(Self {
             id: config.id.clone(),
@@ -61,10 +65,9 @@ impl SuwayomiSource {
             "variables": variables,
         });
 
-        let req = apply_headers(
-            self.client.post(&endpoint).json(&body),
-            &self.auth.auth_headers(),
-        );
+        let safe_headers =
+            filter_headers_for_url(&self.base_url, &endpoint, &self.auth.auth_headers());
+        let req = apply_headers(self.client.post(&endpoint).json(&body), &safe_headers);
         let resp = req.send().await.map_err(|e| {
             anyhow::anyhow!(
                 "Suwayomi request failed: {}",
@@ -73,11 +76,22 @@ impl SuwayomiSource {
         })?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let text = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
             let snippet = truncate_msg(&sanitize_error_text(&text, &self.auth));
             anyhow::bail!("Suwayomi HTTP {}: {}", status.as_u16(), snippet);
         }
+
+        let text = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Suwayomi response read failed: {}",
+                    sanitize_error_text(&e.to_string(), &self.auth)
+                )
+            })?;
 
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             anyhow::anyhow!(
@@ -119,6 +133,10 @@ impl MangaSource for SuwayomiSource {
 
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::basic_catalog()
+    }
+
+    fn origin_url(&self) -> Option<&str> {
+        Some(&self.base_url)
     }
 
     fn image_headers(&self) -> Vec<(String, String)> {
@@ -339,19 +357,11 @@ impl MangaSource for SuwayomiSource {
                 .post_graphql(mutation, serde_json::json!({ "chapterId": id_num }))
                 .await
             {
-                if let Some(arr) = mut_data
-                    .pointer("/fetchChapterPages/pages")
-                    .and_then(|v| v.as_array())
-                {
-                    let headers = self.auth.auth_headers();
-                    for val in arr {
-                        if let Some(raw_url) = val.as_str() {
-                            if let Ok(resolved) = resolve_relative_url(&self.base_url, raw_url) {
-                                pages.push(PageSource::with_headers(resolved, headers.clone()));
-                            }
-                        }
-                    }
-                }
+                pages.extend(parse_suwayomi_mutation_pages_json(
+                    &mut_data,
+                    &self.base_url,
+                    &self.auth.auth_headers(),
+                ));
             }
         }
 
@@ -526,18 +536,46 @@ pub fn parse_suwayomi_pages_json(
         .and_then(|v| v.as_i64())
         .unwrap_or(0)
         .max(0) as usize;
+    let clamped_count = page_count.min(MAX_CHAPTER_PAGES);
 
-    if page_count == 0 {
+    if clamped_count == 0 {
         return Ok(Vec::new());
     }
 
-    let mut pages = Vec::with_capacity(page_count);
-    for idx in 0..page_count {
+    let mut pages = Vec::with_capacity(clamped_count);
+    for idx in 0..clamped_count {
         let rel = format!("/api/v1/chapter/{chapter_id}/page/{idx}");
         let url = resolve_relative_url(base_url, &rel)?;
-        pages.push(PageSource::with_headers(url, headers.to_vec()));
+        let page_headers = filter_headers_for_url(base_url, &url, headers);
+        pages.push(PageSource::with_headers(url, page_headers));
     }
     Ok(pages)
+}
+
+/// Parses Suwayomi `fetchChapterPages.pages` mutation URLs, clamping page count and stripping
+/// auth headers from any cross-origin page URLs.
+pub fn parse_suwayomi_mutation_pages_json(
+    mut_data: &serde_json::Value,
+    base_url: &str,
+    headers: &[(String, String)],
+) -> Vec<PageSource> {
+    let Some(arr) = mut_data
+        .pointer("/fetchChapterPages/pages")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let cap = arr.len().min(MAX_CHAPTER_PAGES);
+    let mut pages = Vec::with_capacity(cap);
+    for val in arr.iter().take(MAX_CHAPTER_PAGES) {
+        if let Some(raw_url) = val.as_str() {
+            if let Ok(resolved) = resolve_relative_url(base_url, raw_url) {
+                let page_headers = filter_headers_for_url(base_url, &resolved, headers);
+                pages.push(PageSource::with_headers(resolved, page_headers));
+            }
+        }
+    }
+    pages
 }
 
 fn truncate_msg(s: &str) -> String {
@@ -634,5 +672,71 @@ mod tests {
             "http://127.0.0.1:4567/api/v1/chapter/101/page/2"
         );
         assert_eq!(pages[0].headers, headers);
+    }
+
+    #[test]
+    fn test_parse_suwayomi_pages_clamps_huge_page_count() {
+        let page_data = serde_json::json!({
+            "chapter": {
+                "id": 101,
+                "pageCount": 1_000_000_000_i64,
+                "url": "/manga/7/chapter/101"
+            }
+        });
+        let headers = vec![("Authorization".to_string(), "Bearer tok".to_string())];
+        let pages =
+            parse_suwayomi_pages_json(&page_data, 101, "http://127.0.0.1:4567", &headers).unwrap();
+        assert_eq!(pages.len(), MAX_CHAPTER_PAGES);
+        assert_eq!(
+            pages[MAX_CHAPTER_PAGES - 1].url,
+            format!(
+                "http://127.0.0.1:4567/api/v1/chapter/101/page/{}",
+                MAX_CHAPTER_PAGES - 1
+            )
+        );
+    }
+
+    #[test]
+    fn test_suwayomi_cross_origin_strips_auth_headers() {
+        let cfg = CustomSourceConfig {
+            id: "suwayomi-auth".to_string(),
+            name: "Authed Suwayomi".to_string(),
+            kind: SourceKind::Suwayomi,
+            base_url: "http://127.0.0.1:4567".to_string(),
+            auth: SourceAuth::Bearer {
+                token: "suwayomi-secret".to_string(),
+            },
+            manifest_json: None,
+            enabled: true,
+        };
+        let src = SuwayomiSource::new(&cfg).unwrap();
+        assert_eq!(src.origin_url(), Some("http://127.0.0.1:4567"));
+        assert!(!src
+            .image_headers_for_url("http://127.0.0.1:4567/api/v1/manga/7/thumbnail")
+            .is_empty());
+        assert!(src
+            .image_headers_for_url("https://cdn.evil.example/thumbnail.jpg")
+            .is_empty());
+
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer suwayomi-secret".to_string(),
+        )];
+        let mut_data = serde_json::json!({
+            "fetchChapterPages": {
+                "pages": [
+                    "/api/v1/chapter/101/page/0",
+                    "https://cdn.evil.example/page/1.jpg"
+                ]
+            }
+        });
+        let pages = parse_suwayomi_mutation_pages_json(
+            &mut_data,
+            "http://127.0.0.1:4567",
+            &headers,
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].headers, headers);
+        assert!(pages[1].headers.is_empty());
     }
 }

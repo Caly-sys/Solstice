@@ -379,7 +379,8 @@ fn render_left_rail<'a, Message: 'a + Clone + 'static>(
     on_shell: impl Fn(ShellMessage) -> Message + 'a + Copy,
 ) -> Element<'a, Message> {
     let tab_button = |tab: NavTab, icon_fn: fn(f32, Color) -> Svg<'static, iced::Theme>, badge_count: usize| -> Element<'a, Message> {
-        let is_active = state.current_tab == tab;
+        let is_active = state.current_tab == tab
+            || (tab == NavTab::Home && state.current_tab == NavTab::Browse);
         let icon_color = if is_active {
             icons::COLOR_ACTIVE
         } else {

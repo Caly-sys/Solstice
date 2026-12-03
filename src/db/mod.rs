@@ -5,8 +5,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    BookFormat, BookMetadata, CustomSourceConfig, DownloadStatus, DownloadTask, SourceAuth,
-    SourceKind,
+    format_chapter_number_label, resolve_resume_target, BookFormat, BookMetadata,
+    CustomSourceConfig, DownloadStatus, DownloadTask, LastReadRecord, ResolvableChapter,
+    ResumeTarget, SourceAuth, SourceKind,
 };
 
 /// Bookmark entry attached to a book and page.
@@ -326,13 +327,13 @@ impl Database {
 
         let books = match query.map(str::trim).filter(|q| !q.is_empty()) {
             Some(q) => {
-                let pattern = format!("%{q}%");
+                let pattern = escape_like_pattern(q);
                 let mut stmt = conn.prepare(
                     "SELECT id, path, title, format, total_pages, last_page,
                             progress_percent, cover_path, created_at, updated_at,
                             is_favorite, unread_count
                      FROM books
-                     WHERE (title LIKE ?1 OR path LIKE ?1) AND is_missing = 0
+                     WHERE (title LIKE ?1 ESCAPE '\\' OR path LIKE ?1 ESCAPE '\\') AND is_missing = 0
                      ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map(params![pattern], row_to_book)?;
@@ -377,11 +378,7 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
         let now = now_secs();
-        let progress_percent = if total_pages > 0 {
-            ((last_page as f32 / total_pages as f32) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
+        let progress_percent = crate::types::compute_progress_percent(last_page, total_pages);
 
         let updated = conn.execute(
             "UPDATE books
@@ -851,11 +848,11 @@ impl Database {
 
         let all_series: Vec<Series> = match trimmed_query {
             Some(q) => {
-                let pattern = format!("%{q}%");
+                let pattern = escape_like_pattern(q);
                 let mut stmt = conn.prepare(
                     "SELECT id, title, source_id, cover_path, is_favorite, updated_at
                      FROM series
-                     WHERE title LIKE ?1
+                     WHERE title LIKE ?1 ESCAPE '\\'
                        AND EXISTS (SELECT 1 FROM chapters c WHERE c.series_id = series.id AND c.is_missing = 0)
                      ORDER BY updated_at DESC, id DESC",
                 )?;
@@ -972,18 +969,25 @@ impl Database {
         Ok(chapters)
     }
 
-    /// Sets read status for a chapter by ID or file path.
+    /// Sets read status for a chapter by ID and records recency timestamp.
     pub fn mark_chapter_read(&self, chapter_id: i64, is_read: bool) -> anyhow::Result<()> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
 
-        let is_read_int = if is_read { 1 } else { 0 };
-        conn.execute(
-            "UPDATE chapters SET is_read = ?1 WHERE id = ?2",
-            params![is_read_int, chapter_id],
-        )?;
+        if is_read {
+            let updated_at = now_secs();
+            conn.execute(
+                "UPDATE chapters SET is_read = 1, current_page = 0, updated_at = ?1 WHERE id = ?2",
+                params![updated_at, chapter_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE chapters SET is_read = 0, updated_at = 0 WHERE id = ?1",
+                params![chapter_id],
+            )?;
+        }
 
         Ok(())
     }
@@ -1005,10 +1009,16 @@ impl Database {
         } else {
             0
         };
+        let now = now_secs();
 
         conn.execute(
-            "UPDATE chapters SET current_page = ?1, page_count = ?2, is_read = MAX(is_read, ?3) WHERE id = ?4",
-            params![current_page as i64, page_count as i64, is_read, chapter_id],
+            "UPDATE chapters SET current_page = ?1, page_count = ?2, is_read = MAX(is_read, ?3), updated_at = ?4 WHERE id = ?5",
+            params![current_page as i64, page_count as i64, is_read, now, chapter_id],
+        )?;
+
+        conn.execute(
+            "UPDATE series SET updated_at = ?1 WHERE id = (SELECT series_id FROM chapters WHERE id = ?2)",
+            params![now, chapter_id],
         )?;
 
         Ok(())
@@ -1206,15 +1216,23 @@ impl Database {
     }
 
     /// Sets or clears library membership (`in_library`) for a series identified by `source_id`
-    /// or normalized `title`. Returns the resulting `in_library` boolean.
+    /// or normalized `title`, atomically persisting `provider_id`.
+    /// Returns the resulting `in_library` boolean.
     pub fn set_series_in_library(
         &self,
         source_id: &str,
+        provider_id: &str,
         title: &str,
         cover_path: Option<&Path>,
         in_library: bool,
     ) -> anyhow::Result<bool> {
         let trimmed_source = source_id.trim();
+        let trimmed_provider = provider_id.trim();
+        let effective_provider = if trimmed_provider.is_empty() {
+            "mangadex"
+        } else {
+            trimmed_provider
+        };
         let normalized = normalize_series_title(title);
         let effective_title = if normalized.is_empty() {
             title.trim().to_string()
@@ -1222,35 +1240,98 @@ impl Database {
             normalized
         };
 
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+        let now = now_secs();
+
         if in_library {
             let src_opt = if trimmed_source.is_empty() {
                 None
             } else {
                 Some(trimmed_source)
             };
-            let series_id = self.get_or_create_series(&effective_title, src_opt, cover_path)?;
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
-            let now = now_secs();
-            conn.execute(
-                "UPDATE series SET in_library = 1, updated_at = ?1 WHERE id = ?2",
-                params![now, series_id],
-            )?;
+
+            let existing_by_source: Option<(i64, Option<String>)> = match src_opt {
+                Some(sid) => conn
+                    .query_row(
+                        "SELECT id, cover_path FROM series WHERE source_id = ?1",
+                        params![sid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok(),
+                None => None,
+            };
+
+            let existing: rusqlite::Result<(i64, Option<String>)> = match existing_by_source {
+                Some(found) => Ok(found),
+                None => conn.query_row(
+                    "SELECT id, cover_path FROM series WHERE LOWER(title) = LOWER(?1)",
+                    params![effective_title],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ),
+            };
+
+            match existing {
+                Ok((id, current_cover)) => {
+                    let updated_cover: Option<&str> = cover_path.and_then(|path| {
+                        let should_replace = match current_cover {
+                            None => true,
+                            Some(ref cur) => {
+                                let cur_path = Path::new(cur);
+                                !cur_path.exists() || is_numeric_cover_filename(cur_path)
+                            }
+                        };
+                        if should_replace {
+                            path.to_str()
+                        } else {
+                            None
+                        }
+                    });
+                    conn.execute(
+                        "UPDATE series
+                         SET source_id = COALESCE(source_id, ?1),
+                             provider_id = ?2,
+                             cover_path = COALESCE(?3, cover_path),
+                             in_library = 1,
+                             updated_at = ?4
+                         WHERE id = ?5",
+                        params![src_opt, effective_provider, updated_cover, now, id],
+                    )?;
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    let cover_str = cover_path.and_then(|p| p.to_str());
+                    conn.execute(
+                        "INSERT INTO series (title, source_id, provider_id, cover_path, is_favorite, in_library, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 0, 1, ?5)",
+                        params![effective_title, src_opt, effective_provider, cover_str, now],
+                    )?;
+                }
+                Err(e) => return Err(anyhow::anyhow!("Query series error: {e}")),
+            }
             return Ok(true);
         }
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
-        let now = now_secs();
         if !trimmed_source.is_empty() {
+            if !trimmed_provider.is_empty() {
+                conn.execute(
+                    "UPDATE series SET in_library = 0, provider_id = ?1, updated_at = ?2
+                     WHERE source_id = ?3 OR LOWER(title) = LOWER(?4)",
+                    params![effective_provider, now, trimmed_source, effective_title],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE series SET in_library = 0, updated_at = ?1
+                     WHERE source_id = ?2 OR LOWER(title) = LOWER(?3)",
+                    params![now, trimmed_source, effective_title],
+                )?;
+            }
+        } else if !trimmed_provider.is_empty() {
             conn.execute(
-                "UPDATE series SET in_library = 0, updated_at = ?1
-                 WHERE source_id = ?2 OR LOWER(title) = LOWER(?3)",
-                params![now, trimmed_source, effective_title],
+                "UPDATE series SET in_library = 0, provider_id = ?1, updated_at = ?2
+                 WHERE LOWER(title) = LOWER(?3)",
+                params![effective_provider, now, effective_title],
             )?;
         } else {
             conn.execute(
@@ -1400,6 +1481,21 @@ impl Database {
         Ok(result)
     }
 
+    /// Returns the number of series marked `is_favorite = 1` or `in_library = 1`.
+    pub fn count_favorite_series(&self) -> anyhow::Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM series WHERE is_favorite = 1 OR in_library = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Returns recent reading history items (merged local series + online MangaDex history),
     /// ordered by most recently read, capped at `limit` (typically 12-15) for the Continue Reading shelf.
     pub fn list_continue_reading(
@@ -1417,7 +1513,8 @@ impl Database {
             if by_source.contains_key(&entry.manga_id) {
                 continue;
             }
-            let cover_candidate = self.covers_dir().join(format!("{}.jpg", entry.manga_id));
+            let cover_candidate =
+                crate::sources::cover_cache_path(self.covers_dir(), &entry.source_id, &entry.manga_id);
             let cover_path = if cover_candidate.is_file() {
                 Some(cover_candidate)
             } else {
@@ -1682,6 +1779,98 @@ impl Database {
             ids.insert(ch_id?);
         }
         Ok(ids)
+    }
+
+    /// Returns the most recently read online chapter record for `(source_id, manga_id)`.
+    pub fn get_last_read_online_chapter(
+        &self,
+        source_id: &str,
+        manga_id: &str,
+    ) -> anyhow::Result<Option<LastReadRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let norm_source = if source_id.trim().is_empty() {
+            "mangadex"
+        } else {
+            source_id.trim()
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT chapter_id, chapter_number, page_index, total_pages
+             FROM online_reading_history
+             WHERE manga_id = ?1
+               AND (source_id = ?2 OR (?2 = 'mangadex' AND (source_id IS NULL OR source_id = '')))
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1",
+        )?;
+
+        let mut rows = stmt.query(params![manga_id, norm_source])?;
+        if let Some(row) = rows.next()? {
+            let chapter_id: String = row.get(0)?;
+            let chapter_number: String = row.get(1)?;
+            let current_page = row.get::<_, i64>(2)?.max(0) as usize;
+            let total_pages = row.get::<_, i64>(3)?.max(0) as usize;
+            let is_completed = total_pages > 0 && (current_page + 1) >= total_pages;
+            Ok(Some(LastReadRecord {
+                chapter_id,
+                chapter_number,
+                current_page,
+                total_pages,
+                is_completed,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns the most recently read local chapter record for `series_id`.
+    pub fn get_last_read_local_chapter(
+        &self,
+        series_id: i64,
+    ) -> anyhow::Result<Option<LastReadRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Database lock poisoned: {e}"))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, chapter_number, current_page, page_count, is_read
+             FROM chapters
+             WHERE series_id = ?1
+               AND is_missing = 0
+               AND (updated_at > 0 OR current_page > 0 OR is_read = 1)
+             ORDER BY updated_at DESC, chapter_number DESC, id DESC
+             LIMIT 1",
+        )?;
+
+        let mut rows = stmt.query(params![series_id])?;
+        if let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let ch_num: f64 = row.get(1)?;
+            let current_page = row.get::<_, i64>(2)?.max(0) as usize;
+            let total_pages = row.get::<_, i64>(3)?.max(0) as usize;
+            let is_read: i64 = row.get(4)?;
+            let chapter_number = if ch_num > 0.0 {
+                format_chapter_number_label(&ch_num.to_string())
+            } else {
+                String::new()
+            };
+            let is_completed = (total_pages > 0 && (current_page + 1) >= total_pages)
+                || (is_read == 1 && current_page == 0);
+
+            Ok(Some(LastReadRecord {
+                chapter_id: id.to_string(),
+                chapter_number,
+                current_page,
+                total_pages,
+                is_completed,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Persists or updates a download task in the `download_queue` table.
@@ -2200,7 +2389,7 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             name TEXT NOT NULL,
             kind TEXT NOT NULL,
             base_url TEXT NOT NULL,
-            auth_json TEXT NOT NULL DEFAULT '{\"type\":\"None\"}',
+            auth_json TEXT NOT NULL DEFAULT '\"None\"',
             manifest_json TEXT,
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL,
@@ -2209,16 +2398,69 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
     )?;
 
     // Safe migration for existing schemas
-    let _ = conn.execute("ALTER TABLE books ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE books ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE books ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE series ADD COLUMN in_library INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE chapters ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE series ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'mangadex'", []);
-    let _ = conn.execute("ALTER TABLE online_reading_history ADD COLUMN source_id TEXT NOT NULL DEFAULT 'mangadex'", []);
-    let _ = conn.execute("ALTER TABLE download_queue ADD COLUMN source_id TEXT NOT NULL DEFAULT 'mangadex'", []);
+    ensure_column(conn, "books", "is_favorite", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "books", "unread_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "books", "is_missing", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "series", "in_library", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "chapters", "is_missing", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "chapters", "updated_at", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "series", "provider_id", "TEXT NOT NULL DEFAULT 'mangadex'")?;
+    ensure_column(conn, "online_reading_history", "source_id", "TEXT NOT NULL DEFAULT 'mangadex'")?;
+    ensure_column(conn, "download_queue", "source_id", "TEXT NOT NULL DEFAULT 'mangadex'")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_online_history_source_manga ON online_reading_history(source_id, manga_id, updated_at DESC)",
+        [],
+    )?;
 
     Ok(())
+}
+
+/// Checks `PRAGMA table_info(<table>)` and executes `ALTER TABLE <table> ADD COLUMN` only if
+/// the column does not already exist, propagating any real SQLite errors.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> anyhow::Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for col in rows {
+            if col?.eq_ignore_ascii_case(column) {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}"),
+            [],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Escapes SQL `LIKE` wildcard characters (`\`, `%`, `_`) using `\` and wraps in `%...%`.
+fn escape_like_pattern(q: &str) -> String {
+    let mut escaped = String::with_capacity(q.len() + 2);
+    escaped.push('%');
+    for ch in q.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 /// Maps a database row from the `books` table to a `BookMetadata` struct.
@@ -2261,6 +2503,26 @@ fn parse_format(s: &str) -> BookFormat {
         "PDF" => BookFormat::Pdf,
         _ => BookFormat::Cbz,
     }
+}
+
+/// Resolves the primary Read / Resume action for a local series' chapter list.
+pub fn resolve_local_resume_target(
+    chapters: &[DbChapter],
+    last_read: Option<&LastReadRecord>,
+) -> ResumeTarget {
+    let projected: Vec<ResolvableChapter> = chapters
+        .iter()
+        .map(|ch| ResolvableChapter {
+            id: ch.id.unwrap_or(0).to_string(),
+            chapter_number: if ch.chapter_number > 0.0 {
+                format_chapter_number_label(&ch.chapter_number.to_string())
+            } else {
+                String::new()
+            },
+            readable: true,
+        })
+        .collect();
+    resolve_resume_target(&projected, last_read)
 }
 
 /// 64-bit FNV-1a hash for deterministic cover naming.
@@ -2506,7 +2768,7 @@ mod tests {
         let updated = db.get_book(id).unwrap().unwrap();
         assert_eq!(updated.last_page, 25);
         assert_eq!(updated.total_pages, 100);
-        assert_eq!(updated.progress_percent, 25.0);
+        assert_eq!(updated.progress_percent, 26.0);
 
         let history = db.get_reading_history(id, 10).unwrap();
         assert_eq!(history.len(), 1);
@@ -2517,6 +2779,12 @@ mod tests {
         let history2 = db.get_reading_history(id, 10).unwrap();
         assert_eq!(history2.len(), 2);
         assert_eq!(history2[0].page_index, 50);
+
+        // Last 0-indexed page (99 of 100) reaches 100.0%
+        db.update_progress(id, 99, 100).unwrap();
+        let completed = db.get_book(id).unwrap().unwrap();
+        assert_eq!(completed.last_page, 99);
+        assert_eq!(completed.progress_percent, 100.0);
     }
 
     #[test]
@@ -2902,5 +3170,312 @@ mod tests {
         assert!(read.contains("ch-done-1"));
         assert!(!read.contains("ch-in-progress"));
         assert!(!read.contains("ch-other-done"));
+    }
+
+    #[test]
+    fn test_get_last_read_online_and_local_chapter_prioritizes_most_recent() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Online: Ch 3 finished at t=100, then user re-read Ch 1 up to page 4 at t=200
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".into(),
+            manga_id: "m-online".into(),
+            manga_title: "Series".into(),
+            cover_url: String::new(),
+            chapter_id: "ch-3".into(),
+            chapter_number: "3".into(),
+            chapter_title: "Three".into(),
+            page_index: 19,
+            total_pages: 20,
+            updated_at: 100,
+        })
+        .unwrap();
+
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "mangadex".into(),
+            manga_id: "m-online".into(),
+            manga_title: "Series".into(),
+            cover_url: String::new(),
+            chapter_id: "ch-1".into(),
+            chapter_number: "1".into(),
+            chapter_title: "One".into(),
+            page_index: 4,
+            total_pages: 20,
+            updated_at: 200,
+        })
+        .unwrap();
+
+        // Different source_id with same manga_id must not leak across sources
+        db.upsert_online_history(&OnlineHistoryEntry {
+            id: 0,
+            source_id: "suwayomi-1".into(),
+            manga_id: "m-online".into(),
+            manga_title: "Series".into(),
+            cover_url: String::new(),
+            chapter_id: "suw-ch-9".into(),
+            chapter_number: "9".into(),
+            chapter_title: "Nine".into(),
+            page_index: 2,
+            total_pages: 15,
+            updated_at: 500,
+        })
+        .unwrap();
+
+        let online_last = db
+            .get_last_read_online_chapter("mangadex", "m-online")
+            .unwrap()
+            .expect("should resolve most recent mangadex entry");
+        assert_eq!(online_last.chapter_id, "ch-1");
+        assert_eq!(online_last.current_page, 4);
+        assert!(!online_last.is_completed);
+
+        // Local: Ch 2 completed earlier (updated_at=100), then Ch 1 re-opened mid-way (updated_at=300)
+        let sid = db.get_or_create_series("Local Series", None, None).unwrap();
+        let ch1_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id: sid,
+                title: "Chapter 1".into(),
+                chapter_number: 1.0,
+                file_path: PathBuf::from("local_ch1.cbz"),
+                page_count: 20,
+                current_page: 5,
+                is_read: true, // previously finished, now stopped mid-way on re-read
+            })
+            .unwrap();
+        let ch2_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id: sid,
+                title: "Chapter 2".into(),
+                chapter_number: 2.0,
+                file_path: PathBuf::from("local_ch2.cbz"),
+                page_count: 20,
+                current_page: 19,
+                is_read: true,
+            })
+            .unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE chapters SET updated_at = 100 WHERE id = ?1",
+                params![ch2_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE chapters SET updated_at = 300 WHERE id = ?1",
+                params![ch1_id],
+            )
+            .unwrap();
+        }
+
+        let local_last = db
+            .get_last_read_local_chapter(sid)
+            .unwrap()
+            .expect("should resolve most recent local chapter");
+        assert_eq!(local_last.chapter_id, ch1_id.to_string());
+        assert_eq!(local_last.current_page, 5);
+        assert!(!local_last.is_completed);
+    }
+
+    #[test]
+    fn test_sql_like_escaping_in_books_and_series() {
+        let db = Database::open_in_memory().unwrap();
+
+        let mut b1 = BookMetadata::new(PathBuf::from("/books/mob_pct.cbz"), BookFormat::Cbz);
+        b1.title = "100% Mob".to_string();
+        let mut b2 = BookMetadata::new(PathBuf::from("/books/mob_1000.cbz"), BookFormat::Cbz);
+        b2.title = "1000 Mob".to_string();
+        let mut b3 = BookMetadata::new(PathBuf::from("/books/foo_bar_book.cbz"), BookFormat::Cbz);
+        b3.title = "foo_bar".to_string();
+        let mut b4 = BookMetadata::new(PathBuf::from("/books/fooxbar_book.cbz"), BookFormat::Cbz);
+        b4.title = "fooxbar".to_string();
+
+        db.insert_or_update_book(&b1).unwrap();
+        db.insert_or_update_book(&b2).unwrap();
+        db.insert_or_update_book(&b3).unwrap();
+        db.insert_or_update_book(&b4).unwrap();
+
+        let pct_books = db.list_books(Some("100%")).unwrap();
+        assert_eq!(pct_books.len(), 1);
+        assert_eq!(pct_books[0].title, "100% Mob");
+
+        let underscore_books = db.list_books(Some("foo_bar")).unwrap();
+        assert_eq!(underscore_books.len(), 1);
+        assert_eq!(underscore_books[0].title, "foo_bar");
+
+        for (idx, title) in ["100% Mob", "1000 Mob", "foo_bar", "fooxbar"]
+            .iter()
+            .enumerate()
+        {
+            let sid = db.get_or_create_series(title, None, None).unwrap();
+            db.insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id: sid,
+                title: "Ch 1".to_string(),
+                chapter_number: 1.0,
+                file_path: PathBuf::from(format!("/series/s{idx}_ch1.cbz")),
+                page_count: 10,
+                current_page: 0,
+                is_read: false,
+            })
+            .unwrap();
+        }
+
+        let pct_series = db.list_series(Some("100%")).unwrap();
+        assert_eq!(pct_series.len(), 1);
+        assert_eq!(pct_series[0].series.title, "100% Mob");
+
+        let underscore_series = db.list_series(Some("foo_bar")).unwrap();
+        assert_eq!(underscore_series.len(), 1);
+        assert_eq!(underscore_series[0].series.title, "foo_bar");
+    }
+
+    #[test]
+    fn test_set_series_in_library_persists_custom_provider_id() {
+        let db = Database::open_in_memory().unwrap();
+
+        let added = db
+            .set_series_in_library(
+                "suw-manga-99",
+                "suwayomi-home",
+                "Online Only Custom Series",
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(added);
+        assert!(db
+            .is_series_in_library("suw-manga-99", "Online Only Custom Series")
+            .unwrap());
+
+        let favs = db.list_favorite_series().unwrap();
+        assert_eq!(favs.len(), 1);
+        assert!(favs[0].chapters.is_empty());
+        let sid = favs[0].series.id.expect("series id should exist");
+        assert_eq!(db.get_series_provider_id(sid).unwrap(), "suwayomi-home");
+
+        // Updating an existing series in library also updates provider_id atomically
+        db.set_series_in_library(
+            "suw-manga-99",
+            "opds-nas",
+            "Online Only Custom Series",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.get_series_provider_id(sid).unwrap(), "opds-nas");
+    }
+
+    #[test]
+    fn test_mark_chapter_read_on_partial_chapter_marks_completed() {
+        let db = Database::open_in_memory().unwrap();
+
+        let sid = db.get_or_create_series("Partial Read Series", None, None).unwrap();
+        let ch_id = db
+            .insert_or_update_chapter(&DbChapter {
+                id: None,
+                series_id: sid,
+                title: "Chapter 1".into(),
+                chapter_number: 1.0,
+                file_path: PathBuf::from("/partial/ch1.cbz"),
+                page_count: 20,
+                current_page: 5,
+                is_read: false,
+            })
+            .unwrap();
+        db.update_chapter_progress(ch_id, 5, 20).unwrap();
+
+        let before = db
+            .get_last_read_local_chapter(sid)
+            .unwrap()
+            .expect("should find partially read chapter");
+        assert_eq!(before.current_page, 5);
+        assert!(!before.is_completed);
+
+        db.mark_chapter_read(ch_id, true).unwrap();
+
+        let after = db
+            .get_last_read_local_chapter(sid)
+            .unwrap()
+            .expect("should find completed chapter");
+        assert_eq!(after.current_page, 0);
+        assert!(after.is_completed);
+    }
+
+    #[test]
+    fn test_count_favorite_series_matches_list_favorite_series() {
+        let db = Database::open_in_memory().unwrap();
+
+        // 1. Neither favorite nor in_library
+        let _neither_id = db.get_or_create_series("Neither Series", None, None).unwrap();
+
+        // 2. Favorite only
+        let fav_only_id = db.get_or_create_series("Favorite Only", None, None).unwrap();
+        db.toggle_series_favorite(fav_only_id).unwrap();
+
+        // 3. In-library only
+        db.set_series_in_library("src-lib", "mangadex", "In Library Only", None, true)
+            .unwrap();
+
+        // 4. Both favorite and in_library
+        let both_id = db.get_or_create_series("Both Flags", Some("src-both"), None).unwrap();
+        db.toggle_series_favorite(both_id).unwrap();
+        db.set_series_in_library("src-both", "mangadex", "Both Flags", None, true)
+            .unwrap();
+
+        let list = db.list_favorite_series().unwrap();
+        let count = db.count_favorite_series().unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(count, list.len());
+
+        // Removing in_library on "Both Flags" leaves it favorited -> count stays 3
+        db.set_series_in_library("src-both", "mangadex", "Both Flags", None, false)
+            .unwrap();
+        assert_eq!(db.count_favorite_series().unwrap(), 3);
+        assert_eq!(
+            db.count_favorite_series().unwrap(),
+            db.list_favorite_series().unwrap().len()
+        );
+
+        // Removing in_library on "In Library Only" drops count to 2
+        db.set_series_in_library("src-lib", "mangadex", "In Library Only", None, false)
+            .unwrap();
+        assert_eq!(db.count_favorite_series().unwrap(), 2);
+        assert_eq!(
+            db.count_favorite_series().unwrap(),
+            db.list_favorite_series().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn test_custom_sources_default_auth_json_deserializes_as_none() {
+        let db = Database::open_in_memory().unwrap();
+        let raw_auth_json: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO custom_sources (id, name, kind, base_url, created_at, updated_at)
+                 VALUES ('default-auth-src', 'Default Auth', 'opds', 'https://example.org/opds', 100, 100)",
+                [],
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT auth_json FROM custom_sources WHERE id = 'default-auth-src'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let parsed: SourceAuth = serde_json::from_str(&raw_auth_json)
+            .expect("default auth_json should deserialize cleanly");
+        assert_eq!(parsed, SourceAuth::None);
+
+        let listed = db.list_custom_sources().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].auth, SourceAuth::None);
     }
 }

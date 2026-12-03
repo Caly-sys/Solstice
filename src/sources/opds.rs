@@ -3,12 +3,16 @@
 //! Supports Komga, Kavita, Calibre-Web, Ubooquity, and Suwayomi OPDS feeds
 //! with optional Basic Auth or API Key headers.
 
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Result;
 
 use super::{
-    apply_headers, resolve_relative_url, sanitize_error_text, validate_source_url, MangaSource,
+    apply_headers, filter_headers_for_url, read_bounded_text, resolve_relative_url,
+    same_origin_redirect_policy, sanitize_error_text, validate_source_url, MangaSource,
+    MAX_CHAPTER_PAGES, MAX_FEED_RESPONSE_BYTES,
 };
 use crate::types::{
     CatalogFilter, ChapterItem, CustomSourceConfig, MangaDetail, MangaItem, PageSource,
@@ -17,6 +21,7 @@ use crate::types::{
 
 const USER_AGENT: &str = "Solstice/0.3 (github.com/Caly-sys/Solstice)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const ENTRY_CACHE_CAPACITY: usize = 512;
 
 pub struct OpdsSource {
     id: String,
@@ -24,16 +29,21 @@ pub struct OpdsSource {
     base_url: String,
     auth: SourceAuth,
     client: reqwest::Client,
+    entry_cache: Mutex<lru::LruCache<String, ParsedOpdsEntry>>,
 }
 
 impl OpdsSource {
     pub fn new(config: &CustomSourceConfig) -> Result<Self> {
         let base_url = validate_source_url(&config.base_url)?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .timeout(REQUEST_TIMEOUT);
+        if !matches!(config.auth, SourceAuth::None) {
+            builder = builder.redirect(same_origin_redirect_policy());
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+
+        let cap = NonZeroUsize::new(ENTRY_CACHE_CAPACITY).expect("non-zero cache capacity");
 
         Ok(Self {
             id: config.id.clone(),
@@ -45,11 +55,34 @@ impl OpdsSource {
             base_url,
             auth: config.auth.clone(),
             client,
+            entry_cache: Mutex::new(lru::LruCache::new(cap)),
         })
     }
 
+    fn cache_entry(&self, entry: &ParsedOpdsEntry) {
+        if let Ok(mut cache) = self.entry_cache.lock() {
+            cache.put(entry.item.id.clone(), entry.clone());
+        }
+    }
+
+    fn cache_entries(&self, entries: &[ParsedOpdsEntry]) {
+        if let Ok(mut cache) = self.entry_cache.lock() {
+            for entry in entries {
+                cache.put(entry.item.id.clone(), entry.clone());
+            }
+        }
+    }
+
+    fn get_cached_entry(&self, manga_id: &str) -> Option<ParsedOpdsEntry> {
+        self.entry_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(manga_id).cloned())
+    }
+
     async fn fetch_feed_raw(&self, url: &str) -> Result<(bool, String)> {
-        let req = apply_headers(self.client.get(url), &self.auth.auth_headers());
+        let safe_headers = filter_headers_for_url(&self.base_url, url, &self.auth.auth_headers());
+        let req = apply_headers(self.client.get(url), &safe_headers);
         let resp = req.send().await.map_err(|e| {
             anyhow::anyhow!(
                 "OPDS request failed: {}",
@@ -63,8 +96,10 @@ impl OpdsSource {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
             anyhow::bail!(
                 "OPDS HTTP {}: {}",
                 status.as_u16(),
@@ -74,6 +109,14 @@ impl OpdsSource {
                     .collect::<String>()
             );
         }
+        let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "OPDS response read failed: {}",
+                    sanitize_error_text(&e.to_string(), &self.auth)
+                )
+            })?;
         let is_opds2 = content_type.contains("opds+json")
             || content_type.contains("application/json")
             || body.trim_start().starts_with('{');
@@ -106,6 +149,10 @@ impl MangaSource for OpdsSource {
 
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::basic_catalog()
+    }
+
+    fn origin_url(&self) -> Option<&str> {
+        Some(&self.base_url)
     }
 
     fn image_headers(&self) -> Vec<(String, String)> {
@@ -141,7 +188,7 @@ impl MangaSource for OpdsSource {
         let query = filter.query.as_deref().map(str::trim).unwrap_or("");
 
         // If a query is given and the feed advertises an OpenSearch / search template, use it
-        let mut active_feed = if !query.is_empty() {
+        let (mut active_feed, used_server_search) = if !query.is_empty() {
             if let Some(ref search_tmpl) = root_feed.search_template {
                 let encoded_q = percent_encode(query);
                 let search_url = search_tmpl
@@ -149,12 +196,12 @@ impl MangaSource for OpdsSource {
                     .replace("%7BsearchTerms%7D", &encoded_q)
                     .replace("%7bsearchTerms%7d", &encoded_q);
                 let resolved = resolve_relative_url(&self.base_url, &search_url)?;
-                self.fetch_parsed_feed(&resolved).await?
+                (self.fetch_parsed_feed(&resolved).await?, true)
             } else {
-                root_feed
+                (root_feed, false)
             }
         } else {
-            root_feed
+            (root_feed, false)
         };
 
         // Follow `next` links cleanly for offset pagination if needed
@@ -176,7 +223,7 @@ impl MangaSource for OpdsSource {
             .items
             .into_iter()
             .filter(|entry| {
-                if query.is_empty() {
+                if query.is_empty() || used_server_search {
                     true
                 } else {
                     entry
@@ -186,7 +233,10 @@ impl MangaSource for OpdsSource {
                         .contains(&query.to_ascii_lowercase())
                 }
             })
-            .map(|entry| entry.item)
+            .map(|entry| {
+                self.cache_entry(&entry);
+                entry.item
+            })
             .collect();
 
         let total = if active_feed.next_url.is_some() {
@@ -205,8 +255,22 @@ impl MangaSource for OpdsSource {
     }
 
     async fn get_manga_details(&self, manga_id: &str) -> Result<MangaDetail> {
+        if let Some(entry) = self.get_cached_entry(manga_id) {
+            let chapters = if let Some(ref sub_url) = entry.subsection_url {
+                let sub_feed = self.fetch_parsed_feed(sub_url).await?;
+                entries_to_chapters(&sub_feed.items, manga_id, &self.id)
+            } else {
+                entries_to_chapters(std::slice::from_ref(&entry), manga_id, &self.id)
+            };
+            return Ok(MangaDetail {
+                item: entry.item,
+                chapters,
+            });
+        }
+
         // Check whether manga_id is a subsection URL or an entry ID in the root feed
         let root_feed = self.fetch_parsed_feed(&self.base_url).await?;
+        self.cache_entries(&root_feed.items);
         if let Some(entry) = root_feed.items.iter().find(|e| e.item.id == manga_id) {
             let chapters = if let Some(ref sub_url) = entry.subsection_url {
                 let sub_feed = self.fetch_parsed_feed(sub_url).await?;
@@ -276,7 +340,8 @@ impl MangaSource for OpdsSource {
 
         // Fallback: treat chapter_id as a direct feed/image URL if valid
         if let Ok(resolved) = resolve_relative_url(&self.base_url, chapter_id) {
-            return Ok(vec![PageSource::with_headers(resolved, headers)]);
+            let safe_headers = filter_headers_for_url(&self.base_url, &resolved, &headers);
+            return Ok(vec![PageSource::with_headers(resolved, safe_headers)]);
         }
 
         anyhow::bail!("Unsupported OPDS chapter reference '{chapter_id}'")
@@ -338,18 +403,20 @@ pub fn expand_opds_pse_pages(
     base_url: &str,
     headers: &[(String, String)],
 ) -> Result<Vec<PageSource>> {
-    if count == 0 || template.trim().is_empty() {
+    let clamped_count = count.min(MAX_CHAPTER_PAGES);
+    if clamped_count == 0 || template.trim().is_empty() {
         anyhow::bail!("OPDS-PSE chapter has 0 pages");
     }
-    let mut pages = Vec::with_capacity(count);
-    for page_num in 0..count {
+    let mut pages = Vec::with_capacity(clamped_count);
+    for page_num in 0..clamped_count {
         let num_str = page_num.to_string();
         let expanded = template
             .replace("{pageNumber}", &num_str)
             .replace("%7BpageNumber%7D", &num_str)
             .replace("%7bpageNumber%7d", &num_str);
         let resolved = resolve_relative_url(base_url, &expanded)?;
-        pages.push(PageSource::with_headers(resolved, headers.to_vec()));
+        let page_headers = filter_headers_for_url(base_url, &resolved, headers);
+        pages.push(PageSource::with_headers(resolved, page_headers));
     }
     Ok(pages)
 }
@@ -776,5 +843,204 @@ mod tests {
             feed.items[0].acquisition_url.as_deref(),
             Some("https://reader.local/dl/pub-1.cbz")
         );
+    }
+
+    #[test]
+    fn test_expand_opds_pse_pages_clamps_huge_count() {
+        let headers = vec![("X-API-Key".to_string(), "secret".to_string())];
+        let pages = expand_opds_pse_pages(
+            "/opds/v1.2/books/101/pages/{pageNumber}",
+            1_000_000_000,
+            "https://komga.local",
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(pages.len(), MAX_CHAPTER_PAGES);
+        assert_eq!(
+            pages[0].url,
+            "https://komga.local/opds/v1.2/books/101/pages/0"
+        );
+        assert_eq!(
+            pages[MAX_CHAPTER_PAGES - 1].url,
+            format!(
+                "https://komga.local/opds/v1.2/books/101/pages/{}",
+                MAX_CHAPTER_PAGES - 1
+            )
+        );
+    }
+
+    #[test]
+    fn test_opds_cross_origin_page_source_strips_auth_headers() {
+        let headers = vec![("Authorization".to_string(), "Basic dXNlcjpwYXNz".to_string())];
+        let same_origin_pages = expand_opds_pse_pages(
+            "/books/1/pages/{pageNumber}",
+            2,
+            "https://komga.local",
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(same_origin_pages.len(), 2);
+        assert_eq!(same_origin_pages[0].headers, headers);
+
+        let cross_origin_pages = expand_opds_pse_pages(
+            "https://cdn.external.example/books/1/pages/{pageNumber}",
+            2,
+            "https://komga.local",
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(cross_origin_pages.len(), 2);
+        assert!(cross_origin_pages.iter().all(|p| p.headers.is_empty()));
+
+        let cfg = CustomSourceConfig {
+            id: "opds-auth".to_string(),
+            name: "Authed OPDS".to_string(),
+            kind: SourceKind::Opds,
+            base_url: "https://komga.local/opds/v1.2/catalog".to_string(),
+            auth: SourceAuth::ApiKey {
+                header_name: "X-API-Key".to_string(),
+                value: "secret-key".to_string(),
+            },
+            manifest_json: None,
+            enabled: true,
+        };
+        let src = OpdsSource::new(&cfg).unwrap();
+        assert_eq!(src.origin_url(), Some("https://komga.local/opds/v1.2/catalog"));
+        assert!(!src
+            .image_headers_for_url("https://komga.local/covers/1.jpg")
+            .is_empty());
+        assert!(src
+            .image_headers_for_url("https://evil.other.example/covers/1.jpg")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_opds_cached_page2_get_manga_details_and_opensearch_no_client_filter() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while buf.len() < 8192 {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let body = if path == "/opds?page=2" {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <feed xmlns="http://www.w3.org/2005/Atom"
+                              xmlns:pse="http://vaemendis.net/opds-pse/ns">
+                          <title>Komga Page 2</title>
+                          <entry>
+                            <id>book-p2</id>
+                            <title>Second Page Saga</title>
+                            <summary>Found only on page 2.</summary>
+                            <link rel="http://opds-spec.org/image" href="/covers/p2.jpg"/>
+                            <link rel="http://vaemendis.net/opds-pse/stream"
+                                  href="/books/p2/pages/{pageNumber}"
+                                  pse:count="4"/>
+                          </entry>
+                        </feed>"#
+                    } else if path.starts_with("/opds/search") {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <feed xmlns="http://www.w3.org/2005/Atom"
+                              xmlns:pse="http://vaemendis.net/opds-pse/ns">
+                          <title>Search Results</title>
+                          <entry>
+                            <id>book-author-match</id>
+                            <title>Omniscient Reader</title>
+                            <summary>Matched server-side by author name.</summary>
+                            <author><name>singNsong</name></author>
+                            <link rel="http://vaemendis.net/opds-pse/stream"
+                                  href="/books/orv/pages/{pageNumber}"
+                                  pse:count="5"/>
+                          </entry>
+                        </feed>"#
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <feed xmlns="http://www.w3.org/2005/Atom"
+                              xmlns:pse="http://vaemendis.net/opds-pse/ns">
+                          <title>Komga Root</title>
+                          <link rel="next" href="/opds?page=2"/>
+                          <link rel="search" type="application/atom+xml" href="/opds/search?q={searchTerms}"/>
+                          <entry>
+                            <id>book-p1</id>
+                            <title>First Page Story</title>
+                            <link rel="http://vaemendis.net/opds-pse/stream"
+                                  href="/books/p1/pages/{pageNumber}"
+                                  pse:count="2"/>
+                          </entry>
+                        </feed>"#
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}/opds");
+        let cfg = CustomSourceConfig {
+            id: "opds-cache".to_string(),
+            name: "Cached OPDS".to_string(),
+            kind: SourceKind::Opds,
+            base_url: base_url.clone(),
+            auth: SourceAuth::None,
+            manifest_json: None,
+            enabled: true,
+        };
+        let source = OpdsSource::new(&cfg).unwrap();
+
+        // Fetch page 2 (offset=1, limit=1) to populate cache with book-p2
+        let (page2_items, _) = source
+            .fetch_catalog(&CatalogFilter::default(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(page2_items.len(), 1);
+        assert_eq!(page2_items[0].id, "book-p2");
+
+        // Opening page-2 item via get_manga_details resolves real cached metadata & chapters
+        let detail = source.get_manga_details("book-p2").await.unwrap();
+        assert_eq!(detail.item.title, "Second Page Saga");
+        assert_eq!(detail.item.description, "Found only on page 2.");
+        assert_eq!(detail.item.cover_url, format!("http://{addr}/covers/p2.jpg"));
+        assert_eq!(detail.chapters.len(), 1);
+        assert!(detail.chapters[0].id.starts_with("pse|4|"));
+
+        // Server-side OpenSearch query by author should NOT be dropped by client-side title filter
+        let search_filter = CatalogFilter {
+            query: Some("singNsong".to_string()),
+            ..Default::default()
+        };
+        let (search_items, _) = source.fetch_catalog(&search_filter, 10, 0).await.unwrap();
+        assert_eq!(search_items.len(), 1);
+        assert_eq!(search_items[0].id, "book-author-match");
+        assert_eq!(search_items[0].title, "Omniscient Reader");
+
+        server.abort();
     }
 }

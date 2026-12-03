@@ -164,6 +164,21 @@ impl DownloadsView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskPrimaryAction {
+    Pause,
+    Resume,
+    None,
+}
+
+pub(crate) fn primary_action_for_status(status: &DownloadStatus) -> TaskPrimaryAction {
+    match status {
+        DownloadStatus::Paused | DownloadStatus::Failed(_) => TaskPrimaryAction::Resume,
+        DownloadStatus::Pending | DownloadStatus::Downloading { .. } => TaskPrimaryAction::Pause,
+        DownloadStatus::Completed => TaskPrimaryAction::None,
+    }
+}
+
 fn render_download_task<'a>(task: &'a DownloadTask) -> Element<'a, DownloadsMessage> {
     let task_id = task.id.clone();
 
@@ -209,32 +224,37 @@ fn render_download_task<'a>(task: &'a DownloadTask) -> Element<'a, DownloadsMess
         DownloadStatus::Paused => text("Paused").size(11).color(theme::TEXT_MUTED),
     };
 
-    let is_paused = matches!(task.status, DownloadStatus::Paused);
-    let pause_resume_btn = if is_paused {
-        button(icons::icon_play(12.0))
-            .style(theme::quick_action_button)
-            .padding(4)
-            .on_press(DownloadsMessage::ResumeTask(task_id.clone()))
-    } else {
-        button(icons::icon_pause(12.0))
-            .style(theme::quick_action_button)
-            .padding(4)
-            .on_press(DownloadsMessage::PauseTask(task_id.clone()))
-    };
-
     let cancel_btn = button(icons::icon_trash(12.0))
         .style(theme::quick_action_button)
         .padding(4)
-        .on_press(DownloadsMessage::CancelTask(task_id));
+        .on_press(DownloadsMessage::CancelTask(task_id.clone()));
 
-    let action_row = row![
-        status_text,
-        Space::with_width(Length::Fill),
-        pause_resume_btn,
-        Space::with_width(Length::Fixed(4.0)),
-        cancel_btn,
-    ]
-    .align_y(Alignment::Center);
+    let mut action_row = row![status_text, Space::with_width(Length::Fill)]
+        .align_y(Alignment::Center);
+
+    match primary_action_for_status(&task.status) {
+        TaskPrimaryAction::Resume => {
+            let resume_btn = button(icons::icon_play(12.0))
+                .style(theme::quick_action_button)
+                .padding(4)
+                .on_press(DownloadsMessage::ResumeTask(task_id));
+            action_row = action_row
+                .push(resume_btn)
+                .push(Space::with_width(Length::Fixed(4.0)));
+        }
+        TaskPrimaryAction::Pause => {
+            let pause_btn = button(icons::icon_pause(12.0))
+                .style(theme::quick_action_button)
+                .padding(4)
+                .on_press(DownloadsMessage::PauseTask(task_id));
+            action_row = action_row
+                .push(pause_btn)
+                .push(Space::with_width(Length::Fixed(4.0)));
+        }
+        TaskPrimaryAction::None => {}
+    }
+
+    action_row = action_row.push(cancel_btn);
 
     container(
         column![title_line, progress, action_row]
@@ -378,5 +398,47 @@ mod tests {
         let _ = view.update(DownloadsMessage::ClearCompleted);
         assert_eq!(view.tasks.len(), 1);
         assert_eq!(view.tasks[0].id, "task-1");
+    }
+
+    #[test]
+    fn test_primary_action_for_download_status() {
+        assert_eq!(
+            primary_action_for_status(&DownloadStatus::Failed("network error".into())),
+            TaskPrimaryAction::Resume
+        );
+        assert_eq!(
+            primary_action_for_status(&DownloadStatus::Paused),
+            TaskPrimaryAction::Resume
+        );
+        assert_eq!(
+            primary_action_for_status(&DownloadStatus::Pending),
+            TaskPrimaryAction::Pause
+        );
+        assert_eq!(
+            primary_action_for_status(&DownloadStatus::Downloading {
+                current_page: 2,
+                total_pages: 10,
+            }),
+            TaskPrimaryAction::Pause
+        );
+        assert_eq!(
+            primary_action_for_status(&DownloadStatus::Completed),
+            TaskPrimaryAction::None
+        );
+
+        let view = DownloadsView {
+            tasks: vec![DownloadTask {
+                id: "task-failed".into(),
+                manga_id: "m-fail".into(),
+                manga_title: "Failed Manga".into(),
+                chapter_id: "c-fail".into(),
+                chapter_number: "4".into(),
+                total_pages: 10,
+                downloaded_pages: 3,
+                status: DownloadStatus::Failed("timeout".into()),
+                source_id: "mangadex".into(),
+            }],
+        };
+        let _element = view.view();
     }
 }

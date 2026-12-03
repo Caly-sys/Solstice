@@ -4,7 +4,7 @@
 //! SQLite library indexing, and cover thumbnail caching.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,9 +84,10 @@ struct DownloaderInner {
     tasks: Mutex<Vec<DownloadTask>>,
     providers: Mutex<HashMap<String, Arc<dyn MangaSource>>>,
     source_registry: Mutex<Option<Arc<std::sync::RwLock<SourceRegistry>>>>,
-    notify: Notify,
+    notify: Arc<Notify>,
     interrupt_notify: Notify,
     client: reqwest::Client,
+    auth_client: reqwest::Client,
     max_concurrent_pages: AtomicUsize,
 }
 
@@ -105,6 +106,13 @@ impl Downloader {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let auth_client = reqwest::Client::builder()
+            .user_agent("Solstice/0.1 (github.com/solstice/reader)")
+            .redirect(crate::sources::same_origin_redirect_policy())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let initial_tasks = db.load_download_tasks().unwrap_or_default();
 
         let inner = Arc::new(DownloaderInner {
@@ -113,9 +121,10 @@ impl Downloader {
             tasks: Mutex::new(initial_tasks),
             providers: Mutex::new(HashMap::new()),
             source_registry: Mutex::new(None),
-            notify: Notify::new(),
+            notify: Arc::new(Notify::new()),
             interrupt_notify: Notify::new(),
             client,
+            auth_client,
             max_concurrent_pages: AtomicUsize::new(DEFAULT_CONCURRENT_PAGE_DOWNLOADS),
         });
 
@@ -352,7 +361,7 @@ impl Downloader {
         }
     }
 
-    /// Returns the number of tasks actively downloading right now.
+    /// Returns the number of tasks queued (`Pending`) or actively downloading right now.
     pub fn active_downloads_count(&self) -> usize {
         self.inner
             .tasks
@@ -360,7 +369,12 @@ impl Downloader {
             .map(|tasks| {
                 tasks
                     .iter()
-                    .filter(|t| matches!(t.status, DownloadStatus::Downloading { .. }))
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            DownloadStatus::Pending | DownloadStatus::Downloading { .. }
+                        )
+                    })
                     .count()
             })
             .unwrap_or(0)
@@ -425,10 +439,7 @@ async fn worker_loop(inner: Arc<DownloaderInner>) {
         };
 
         let Some(mut task) = next_task else {
-            tokio::select! {
-                _ = inner.notify.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
-            }
+            inner.notify.notified().await;
             continue;
         };
 
@@ -536,6 +547,7 @@ async fn process_task(
     for page_idx in missing_indices {
         let sem = semaphore.clone();
         let client = inner.client.clone();
+        let auth_client = inner.auth_client.clone();
         let provider_clone = provider.clone();
         let chapter_id = task.chapter_id.clone();
         let shared_urls = shared_urls.clone();
@@ -564,7 +576,13 @@ async fn process_task(
                     .await
                     .map_err(|_| anyhow::anyhow!("Concurrency semaphore closed"))?;
 
-                match apply_headers(client.get(&url), &page_source.headers)
+                let active_client = if page_source.headers.is_empty() {
+                    &client
+                } else {
+                    &auth_client
+                };
+
+                match apply_headers(active_client.get(&url), &page_source.headers)
                     .send()
                     .await
                 {
@@ -574,11 +592,16 @@ async fn process_task(
                         let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
 
                         if status.is_success() {
-                            match resp.bytes().await {
+                            match crate::sources::read_bounded_bytes(
+                                resp,
+                                crate::sources::MAX_IMAGE_RESPONSE_BYTES,
+                            )
+                            .await
+                            {
                                 Ok(bytes) => {
                                     return Ok::<(usize, Vec<u8>), anyhow::Error>((
                                         page_idx,
-                                        bytes.to_vec(),
+                                        bytes,
                                     ));
                                 }
                                 Err(e) => {
@@ -736,37 +759,36 @@ async fn process_task(
         return Ok(());
     }
 
-    // Collect verified pages in sequential order from the staging directory
-    let mut pages = Vec::with_capacity(total_pages);
-    for idx in 0..total_pages {
-        let page_path = staged_page_path(&staging_dir, idx);
-        let page_bytes = std::fs::read(&page_path).map_err(|e| {
-            anyhow::anyhow!("Missing staged page at index {idx} ({page_path:?}): {e}")
-        })?;
-        if page_bytes.is_empty() {
-            return Err(anyhow::anyhow!("Staged page at index {idx} is empty"));
-        }
-        pages.push(page_bytes);
-    }
-
-    // 3. Create CBZ archive on disk
-    std::fs::create_dir_all(&target_dir)
+    // 3. Create target directory & download series cover if missing
+    tokio::fs::create_dir_all(&target_dir)
+        .await
         .map_err(|e| anyhow::anyhow!("Failed to create directory {target_dir:?}: {e}"))?;
 
     // Download series cover to <download_dir>/<Sanitized Series Title>/cover.jpg if missing
     let series_cover_file = target_dir.join("cover.jpg");
     if !series_cover_file.is_file() {
-        let cover_headers = provider.image_headers();
         if let Ok(details) = provider.get_manga_details(&task.manga_id).await {
             if !details.item.cover_url.is_empty() {
-                if let Ok(resp) = apply_headers(inner.client.get(&details.item.cover_url), &cover_headers)
-                    .send()
-                    .await
+                let cover_headers = provider.image_headers_for_url(&details.item.cover_url);
+                let active_client = if cover_headers.is_empty() {
+                    &inner.client
+                } else {
+                    &inner.auth_client
+                };
+                if let Ok(resp) =
+                    apply_headers(active_client.get(&details.item.cover_url), &cover_headers)
+                        .send()
+                        .await
                 {
                     if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
+                        if let Ok(bytes) = crate::sources::read_bounded_bytes(
+                            resp,
+                            crate::sources::MAX_IMAGE_RESPONSE_BYTES,
+                        )
+                        .await
+                        {
                             if !bytes.is_empty() {
-                                let _ = std::fs::write(&series_cover_file, &bytes);
+                                let _ = tokio::fs::write(&series_cover_file, &bytes).await;
                             }
                         }
                     }
@@ -775,23 +797,26 @@ async fn process_task(
         }
     }
 
-    // Fallback: write page 1 to <download_dir>/<Sanitized Series Title>/cover.jpg so cover stays isolated per series
-    if !series_cover_file.is_file() {
-        if let Some(first_page) = pages.first() {
-            if !first_page.is_empty() {
-                let _ = std::fs::write(&series_cover_file, first_page);
-            }
-        }
-    }
-
     let file_name = cbz_filename_for_chapter(&task.chapter_number, &task.chapter_id);
     let cbz_path = target_dir.join(&file_name);
-    let temp_cbz_path = target_dir.join(format!(".tmp_{file_name}"));
 
-    create_cbz_archive(&temp_cbz_path, &pages)?;
+    // Stream staged page files directly from disk into a Stored CBZ archive off the async executor.
+    let staging_dir_for_zip = staging_dir.clone();
+    let cbz_path_for_zip = cbz_path.clone();
+    let series_cover_for_zip = series_cover_file.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        // Fallback: copy page 1 to <download_dir>/<Sanitized Series Title>/cover.jpg so cover stays isolated per series
+        if !series_cover_for_zip.is_file() {
+            let first_page_path = staged_page_path(&staging_dir_for_zip, 0);
+            if first_page_path.is_file() {
+                let _ = std::fs::copy(&first_page_path, &series_cover_for_zip);
+            }
+        }
 
-    std::fs::rename(&temp_cbz_path, &cbz_path)
-        .map_err(|e| anyhow::anyhow!("Failed to rename temp CBZ to {cbz_path:?}: {e}"))?;
+        assemble_cbz_from_staged_files(&staging_dir_for_zip, total_pages, &cbz_path_for_zip)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("CBZ assembly worker join error: {e}"))??;
 
     // 4. Automatic SQLite Indexing (Series + Chapter hierarchy + Book compatibility)
     let cover_opt = if series_cover_file.is_file() {
@@ -840,10 +865,17 @@ async fn process_task(
 
     if let Some(cover_path) = cover_opt {
         let _ = inner.db.update_series_cover(series_id, cover_path);
-    } else if let Some(first_page) = pages.first() {
-        if !first_page.is_empty() {
-            if let Ok(cover_thumb) = inner.db.save_series_cover(&canonical_title, Some(&task.manga_id), first_page) {
-                let _ = inner.db.update_series_cover(series_id, &cover_thumb);
+    } else {
+        let first_page_path = staged_page_path(&staging_dir, 0);
+        if let Ok(first_page) = std::fs::read(&first_page_path) {
+            if !first_page.is_empty() {
+                if let Ok(cover_thumb) = inner.db.save_series_cover(
+                    &canonical_title,
+                    Some(&task.manga_id),
+                    &first_page,
+                ) {
+                    let _ = inner.db.update_series_cover(series_id, &cover_thumb);
+                }
             }
         }
     }
@@ -871,7 +903,10 @@ async fn process_task(
 pub fn cbz_filename_for_chapter(chapter_number: &str, chapter_id: &str) -> String {
     let sanitized_chapter = sanitize_filename(chapter_number);
     let sanitized_id = sanitize_filename(chapter_id);
-    if chapter_number.trim().is_empty() || sanitized_chapter == "Unknown" {
+    if chapter_number.trim().is_empty()
+        || sanitized_chapter == "untitled"
+        || sanitized_chapter == "Unknown"
+    {
         format!("Ch. Oneshot ({sanitized_id}).cbz")
     } else {
         let short_id: String = sanitized_id.chars().take(8).collect();
@@ -891,6 +926,134 @@ pub fn detect_image_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Streams staged page files directly from disk into a `Stored` CBZ archive and
+/// safely replaces any existing destination `.cbz` on Windows.
+/// Always deletes the temporary `.tmp_*` archive on any error path.
+fn assemble_cbz_from_staged_files(
+    staging_dir: &Path,
+    total_pages: usize,
+    cbz_path: &Path,
+) -> anyhow::Result<()> {
+    if let Some(parent) = cbz_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("Failed to create directory {parent:?}: {e}"))?;
+    }
+
+    let file_name = cbz_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chapter.cbz");
+    let temp_cbz_path = cbz_path.with_file_name(format!(".tmp_{file_name}"));
+    let mut temp_guard = TempFileGuard::new(temp_cbz_path.clone());
+
+    {
+        let out_file = std::fs::File::create(&temp_cbz_path).map_err(|e| {
+            anyhow::anyhow!("Failed to create temp CBZ file at {temp_cbz_path:?}: {e}")
+        })?;
+        let mut zip = zip::ZipWriter::new(out_file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        for idx in 0..total_pages {
+            let page_path = staged_page_path(staging_dir, idx);
+            let mut src_file = std::fs::File::open(&page_path).map_err(|e| {
+                anyhow::anyhow!("Missing staged page at index {idx} ({page_path:?}): {e}")
+            })?;
+            let meta = src_file.metadata().map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read metadata for staged page {idx} ({page_path:?}): {e}"
+                )
+            })?;
+            if meta.len() == 0 {
+                return Err(anyhow::anyhow!("Staged page at index {idx} is empty"));
+            }
+
+            let mut header = [0u8; 64];
+            let header_len = src_file.read(&mut header).map_err(|e| {
+                anyhow::anyhow!("Failed to read header for staged page {idx} ({page_path:?}): {e}")
+            })?;
+            if header_len == 0 {
+                return Err(anyhow::anyhow!("Staged page at index {idx} is empty"));
+            }
+            let ext = detect_image_extension(&header[..header_len]);
+            src_file.seek(SeekFrom::Start(0)).map_err(|e| {
+                anyhow::anyhow!("Failed to seek staged page {idx} ({page_path:?}): {e}")
+            })?;
+
+            let entry_name = format!("{:03}.{ext}", idx + 1);
+            zip.start_file(&entry_name, options)
+                .map_err(|e| anyhow::anyhow!("Failed to start zip entry {entry_name}: {e}"))?;
+            std::io::copy(&mut src_file, &mut zip).map_err(|e| {
+                anyhow::anyhow!("Failed to stream page {entry_name} into CBZ: {e}")
+            })?;
+        }
+
+        let finished_file = zip
+            .finish()
+            .map_err(|e| anyhow::anyhow!("Failed to finish CBZ archive: {e}"))?;
+        drop(finished_file);
+    }
+
+    // Safely replace existing destination CBZ on Windows before renaming temp -> target.
+    if cbz_path.exists() {
+        let backup_path = cbz_path.with_file_name(format!(".bak_{file_name}"));
+        if backup_path.exists() {
+            let _ = std::fs::remove_file(&backup_path);
+        }
+        if std::fs::rename(cbz_path, &backup_path).is_ok() {
+            match std::fs::rename(&temp_cbz_path, cbz_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup_path);
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&backup_path, cbz_path);
+                    return Err(anyhow::anyhow!(
+                        "Failed to rename temp CBZ to {cbz_path:?}: {err}"
+                    ));
+                }
+            }
+        } else {
+            std::fs::remove_file(cbz_path).map_err(|err| {
+                anyhow::anyhow!(
+                    "Failed to remove existing CBZ {cbz_path:?} before overwrite: {err}"
+                )
+            })?;
+            std::fs::rename(&temp_cbz_path, cbz_path).map_err(|err| {
+                anyhow::anyhow!("Failed to rename temp CBZ to {cbz_path:?}: {err}")
+            })?;
+        }
+    } else {
+        std::fs::rename(&temp_cbz_path, cbz_path)
+            .map_err(|e| anyhow::anyhow!("Failed to rename temp CBZ to {cbz_path:?}: {e}"))?;
+    }
+
+    temp_guard.disarm();
+    Ok(())
+}
+
 /// Builds a standard CBZ (ZIP) archive from in-memory pages with sequential 3-digit naming
 /// and magic-byte image extensions.
 pub fn create_cbz_archive(path: &Path, pages: &[Vec<u8>]) -> anyhow::Result<()> {
@@ -898,7 +1061,7 @@ pub fn create_cbz_archive(path: &Path, pages: &[Vec<u8>]) -> anyhow::Result<()> 
         .map_err(|e| anyhow::anyhow!("Failed to create CBZ file at {path:?}: {e}"))?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+        .compression_method(zip::CompressionMethod::Stored);
 
     for (i, page_bytes) in pages.iter().enumerate() {
         let ext = detect_image_extension(page_bytes);
@@ -921,7 +1084,7 @@ pub fn create_cbz_in_memory(pages: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
     {
         let mut zip = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(zip::CompressionMethod::Stored);
 
         for (i, page_bytes) in pages.iter().enumerate() {
             let ext = detect_image_extension(page_bytes);
@@ -938,21 +1101,66 @@ pub fn create_cbz_in_memory(pages: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
-/// Sanitizes a string for filesystem directory and file names.
+const MAX_SANITIZED_FILENAME_CHARS: usize = 120;
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes a string for filesystem directory and file names across Windows and Unix.
 pub fn sanitize_filename(name: &str) -> String {
     let sanitized: String = name
         .chars()
+        .filter(|c| !c.is_ascii_control())
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect();
 
-    let trimmed = sanitized.trim().trim_matches('.').trim();
+    let trimmed = sanitized.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
-        "Unknown".to_string()
+        return "untitled".to_string();
+    }
+
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    let prefixed = if is_windows_reserved_device_name(stem) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    };
+
+    let truncated: String = prefixed.chars().take(MAX_SANITIZED_FILENAME_CHARS).collect();
+    let final_name = truncated.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_name.is_empty() {
+        "untitled".to_string()
+    } else {
+        final_name.to_string()
     }
 }
 
@@ -1111,7 +1319,6 @@ mod tests {
     use crate::types::{
         CatalogFilter, MangaDetail, MangaItem, PageSource, SourceCapabilities, SourceKind,
     };
-    use std::io::Read;
 
     /// Mock MangaSource for offline testing.
     struct MockSourceProvider {
@@ -1321,8 +1528,33 @@ mod tests {
         assert_eq!(sanitize_filename("One Piece: Film Red"), "One Piece_ Film Red");
         assert_eq!(sanitize_filename("Fate/stay night"), "Fate_stay night");
         assert_eq!(sanitize_filename("Chapter 12.5?*"), "Chapter 12.5__");
-        assert_eq!(sanitize_filename("..."), "Unknown");
-        assert_eq!(sanitize_filename("  "), "Unknown");
+        assert_eq!(sanitize_filename("..."), "untitled");
+        assert_eq!(sanitize_filename("  "), "untitled");
+        assert_eq!(sanitize_filename("\x00\x1f\x7f"), "untitled");
+
+        // Windows reserved device names (case-insensitive, with or without extension)
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_filename("com1"), "_com1");
+        assert_eq!(sanitize_filename("LPT9.cbz"), "_LPT9.cbz");
+        assert_eq!(sanitize_filename("prn"), "_prn");
+        assert_eq!(sanitize_filename("AUX.tar.gz"), "_AUX.tar.gz");
+
+        // Control characters + trailing dots and spaces
+        assert_eq!(sanitize_filename("bad\x00\x1fname   ... "), "badname");
+
+        // Long 300-char UTF-8 string with multibyte characters safely truncated <= 120 chars
+        let long_utf8: String = "日本語漫画テスト🌸".repeat(40); // 360 chars
+        assert!(long_utf8.chars().count() >= 300);
+        let sanitized_long = sanitize_filename(&long_utf8);
+        assert!(sanitized_long.chars().count() <= 120);
+        assert_eq!(sanitized_long.chars().count(), 120);
+
+        // Trailing dots/spaces exposed by truncation are also trimmed
+        let tricky_trunc = format!("{} . . ", "a".repeat(118));
+        assert_eq!(sanitize_filename(&tricky_trunc), "a".repeat(118));
+        let tricky_trunc2 = format!("{} . {}", "a".repeat(118), "b".repeat(50));
+        assert_eq!(sanitize_filename(&tricky_trunc2), "a".repeat(118));
     }
 
     #[tokio::test]
@@ -2030,5 +2262,122 @@ mod tests {
             !staging_dir.exists(),
             "Staging directory should be removed when task is cancelled"
         );
+    }
+
+    #[test]
+    fn test_assemble_cbz_overwrites_existing_with_stored_zip_and_no_tmp_leak() {
+        let temp_dir = tempfile::tempdir().expect("tempdir failed");
+        let target_dir = temp_dir.path().join("Series");
+        let staging_dir = target_dir.join(".staging_ch1");
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir failed");
+
+        let cbz_path = target_dir.join("Ch. 1 [abcd1234].cbz");
+
+        // Pre-seed an existing CBZ file to verify safe overwrite on Windows
+        let old_page = b"\xFF\xD8\xFF\xE0OldJpegData".to_vec();
+        create_cbz_archive(&cbz_path, &[old_page]).expect("create initial CBZ failed");
+        assert!(cbz_path.is_file());
+
+        // Stage new pages and overwrite existing CBZ
+        let new_page1 = b"\x89PNG\r\n\x1a\nNewPageOneBytes";
+        let new_page2 = b"\xFF\xD8\xFF\xE0NewPageTwoBytes";
+        write_staged_page(&staging_dir, 0, new_page1).expect("stage page 0 failed");
+        write_staged_page(&staging_dir, 1, new_page2).expect("stage page 1 failed");
+
+        assemble_cbz_from_staged_files(&staging_dir, 2, &cbz_path)
+            .expect("assemble_cbz_from_staged_files should cleanly overwrite existing CBZ");
+
+        // Verify valid Stored ZIP with the new pages
+        let file = std::fs::File::open(&cbz_path).expect("open overwritten CBZ failed");
+        let mut archive = zip::ZipArchive::new(file).expect("parse overwritten CBZ failed");
+        assert_eq!(archive.len(), 2);
+
+        {
+            let mut e1 = archive.by_name("001.png").expect("001.png missing");
+            assert_eq!(e1.compression(), zip::CompressionMethod::Stored);
+            let mut buf = Vec::new();
+            e1.read_to_end(&mut buf).expect("read 001.png failed");
+            assert_eq!(buf.as_slice(), new_page1);
+        }
+        {
+            let mut e2 = archive.by_name("002.jpg").expect("002.jpg missing");
+            assert_eq!(e2.compression(), zip::CompressionMethod::Stored);
+            let mut buf = Vec::new();
+            e2.read_to_end(&mut buf).expect("read 002.jpg failed");
+            assert_eq!(buf.as_slice(), new_page2);
+        }
+
+        // Verify no leftover .tmp_* or .bak_* files in target_dir
+        let leftover: Vec<String> = std::fs::read_dir(&target_dir)
+            .expect("read target_dir failed")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".tmp_") || name.starts_with(".bak_"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "Found unexpected leftover temp/backup files: {leftover:?}"
+        );
+
+        // Verify error path removes .tmp_* and preserves existing CBZ
+        let broken_staging = target_dir.join(".staging_broken");
+        std::fs::create_dir_all(&broken_staging).expect("create broken staging failed");
+        write_staged_page(&broken_staging, 0, new_page1).expect("stage page 0 failed");
+        // Page 1 intentionally missing -> assembly must fail and clean up .tmp_*
+        let err = assemble_cbz_from_staged_files(&broken_staging, 2, &cbz_path);
+        assert!(err.is_err(), "Missing staged page should return an error");
+
+        let leftover_after_err: Vec<String> = std::fs::read_dir(&target_dir)
+            .expect("read target_dir failed")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".tmp_") || name.starts_with(".bak_"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "Error path leaked temp files: {leftover_after_err:?}"
+        );
+        assert!(
+            cbz_path.is_file(),
+            "Existing CBZ should remain intact when assembly fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_active_downloads_count_includes_pending_and_downloading() {
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let db = Database::open_in_memory().expect("db open failed");
+        let downloader = Downloader::new(db, dir.path().to_path_buf());
+
+        {
+            let mut tasks = downloader.inner.tasks.lock().expect("tasks lock");
+            let make_task = |id: &str, status: DownloadStatus| DownloadTask {
+                id: id.to_string(),
+                source_id: "mangadex".to_string(),
+                manga_id: "m1".to_string(),
+                manga_title: "Series".to_string(),
+                chapter_id: id.to_string(),
+                chapter_number: "1".to_string(),
+                total_pages: 10,
+                downloaded_pages: 0,
+                status,
+            };
+            tasks.push(make_task("t-pending", DownloadStatus::Pending));
+            tasks.push(make_task(
+                "t-downloading",
+                DownloadStatus::Downloading {
+                    current_page: 5,
+                    total_pages: 10,
+                },
+            ));
+            tasks.push(make_task("t-paused", DownloadStatus::Paused));
+            tasks.push(make_task(
+                "t-failed",
+                DownloadStatus::Failed("timeout".to_string()),
+            ));
+            tasks.push(make_task("t-completed", DownloadStatus::Completed));
+        }
+
+        assert_eq!(downloader.active_downloads_count(), 2);
     }
 }

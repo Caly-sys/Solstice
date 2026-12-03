@@ -13,7 +13,10 @@ use anyhow::Result;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use super::{MangaSource, PRIMARY_SOURCE_ID};
+use super::{
+    cover_cache_path, read_bounded_bytes, read_bounded_text, write_file_atomic, MangaSource,
+    MAX_FEED_RESPONSE_BYTES, MAX_IMAGE_RESPONSE_BYTES, PRIMARY_SOURCE_ID,
+};
 use crate::types::{
     CatalogFilter, CatalogSort, ChapterItem, DiscoverySectionKind, MangaDetail, MangaItem,
     OriginLangFilter, PageSource, SourceCapabilities, SourceKind,
@@ -24,6 +27,7 @@ const DEFAULT_UPLOADS_BASE: &str = "https://uploads.mangadex.org";
 const USER_AGENT: &str = "Solstice/0.1 (github.com/solstice/reader)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_LIMIT_DELAY: Duration = Duration::from_millis(200);
+const COVER_RATE_LIMIT_DELAY: Duration = Duration::from_millis(40);
 const CHAPTER_FEED_LIMIT: usize = 500;
 const CHAPTER_FEED_MAX_OFFSET: usize = 10_000;
 const MAX_HTTP_ATTEMPTS: u32 = 3;
@@ -268,6 +272,8 @@ pub struct MangaDexProvider {
     preferred_language: std::sync::RwLock<String>,
     last_request: Arc<Mutex<Option<Instant>>>,
     min_request_interval: Duration,
+    last_cover_request: Arc<Mutex<Option<Instant>>>,
+    min_cover_request_interval: Duration,
 }
 
 impl MangaDexProvider {
@@ -291,6 +297,8 @@ impl MangaDexProvider {
             preferred_language: std::sync::RwLock::new("en".to_string()),
             last_request: Arc::new(Mutex::new(None)),
             min_request_interval: RATE_LIMIT_DELAY,
+            last_cover_request: Arc::new(Mutex::new(None)),
+            min_cover_request_interval: COVER_RATE_LIMIT_DELAY,
         }
     }
 
@@ -312,13 +320,25 @@ impl MangaDexProvider {
             .unwrap_or_else(|_| "en".to_string())
     }
 
-    /// Sleep briefly if requests are sent faster than the allowed rate limit (200ms).
+    /// Sleep briefly if API requests are sent faster than the allowed rate limit (200ms).
     async fn rate_limit(&self) {
         let mut last = self.last_request.lock().await;
         if let Some(prev) = *last {
             let elapsed = prev.elapsed();
             if elapsed < self.min_request_interval {
                 tokio::time::sleep(self.min_request_interval - elapsed).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
+    /// Independent limiter for MangaDex CDN cover requests so thumbnail bursts never starve API calls.
+    async fn cover_rate_limit(&self) {
+        let mut last = self.last_cover_request.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < self.min_cover_request_interval {
+                tokio::time::sleep(self.min_cover_request_interval - elapsed).await;
             }
         }
         *last = Some(Instant::now());
@@ -360,7 +380,9 @@ impl MangaDexProvider {
             let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
 
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                    .await
+                    .unwrap_or_default();
                 if attempt < MAX_HTTP_ATTEMPTS {
                     let wait = retry_dur
                         .unwrap_or_else(|| Duration::from_secs((u64::from(attempt) * 2).min(MAX_RETRY_AFTER_SECS)));
@@ -374,7 +396,9 @@ impl MangaDexProvider {
             }
 
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                    .await
+                    .unwrap_or_default();
                 if status.is_server_error() && attempt < MAX_HTTP_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
                     continue;
@@ -385,9 +409,11 @@ impl MangaDexProvider {
                 ));
             }
 
-            let body = resp.text().await.map_err(|e| {
-                anyhow::anyhow!("MangaDex {action} failed reading response body for {url}: {e}")
-            })?;
+            let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("MangaDex {action} failed reading response body for {url}: {e}")
+                })?;
 
             return serde_json::from_str::<T>(&body).map_err(|e| {
                 let snippet = truncate_snippet(&body, ERROR_SNIPPET_MAX_CHARS);
@@ -408,7 +434,7 @@ impl MangaDexProvider {
         cover_url: &str,
         cache_dir: &Path,
     ) -> Result<PathBuf> {
-        let file_path = cache_dir.join(format!("{}.jpg", manga_id));
+        let file_path = cover_cache_path(cache_dir, PRIMARY_SOURCE_ID, manga_id);
 
         if file_path.is_file() {
             if let Ok(meta) = tokio::fs::metadata(&file_path).await {
@@ -422,14 +448,14 @@ impl MangaDexProvider {
             anyhow::bail!("Cannot cache empty cover URL for manga '{}'", manga_id);
         }
 
-        // Limit concurrent cover image fetches with a Semaphore (max 4 concurrent requests)
-        let sem = COVER_DOWNLOAD_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(4));
+        // Limit concurrent cover image fetches with a Semaphore (max 6 concurrent requests)
+        let sem = COVER_DOWNLOAD_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(6));
         let _permit = sem.acquire().await.ok();
 
         let mut attempts: u32 = 0;
         let bytes = loop {
             attempts += 1;
-            self.rate_limit().await;
+            self.cover_rate_limit().await;
 
             let req_res = self.client.get(cover_url).send().await;
             match req_res {
@@ -439,7 +465,9 @@ impl MangaDexProvider {
                     let retry_suffix = format_retry_after_suffix(retry_raw.as_deref());
 
                     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                            .await
+                            .unwrap_or_default();
                         if attempts < MAX_HTTP_ATTEMPTS {
                             let wait = retry_dur.unwrap_or_else(|| {
                                 Duration::from_secs((u64::from(attempts) * 2).min(MAX_RETRY_AFTER_SECS))
@@ -454,7 +482,9 @@ impl MangaDexProvider {
                     }
 
                     if !status.is_success() {
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                            .await
+                            .unwrap_or_default();
                         if status.is_server_error() && attempts < MAX_HTTP_ATTEMPTS {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             continue;
@@ -465,7 +495,7 @@ impl MangaDexProvider {
                         );
                     }
 
-                    match resp.bytes().await {
+                    match read_bounded_bytes(resp, MAX_IMAGE_RESPONSE_BYTES).await {
                         Ok(b) => break b,
                         Err(_e) if attempts < MAX_HTTP_ATTEMPTS => {
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -490,13 +520,11 @@ impl MangaDexProvider {
             }
         };
 
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                anyhow::anyhow!("Failed to create cover cache directory '{parent:?}': {e}")
-            })?;
+        if bytes.is_empty() {
+            anyhow::bail!("MangaDex cover image response was empty for '{manga_id}'");
         }
 
-        tokio::fs::write(&file_path, &bytes).await.map_err(|e| {
+        write_file_atomic(&file_path, &bytes).await.map_err(|e| {
             anyhow::anyhow!("Failed to write cover cache file '{file_path:?}': {e}")
         })?;
 
@@ -673,7 +701,9 @@ impl MangaSource for MangaDexProvider {
             .map_err(|e| anyhow::anyhow!("MangaDex connection test failed: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_text(resp, MAX_FEED_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
             anyhow::bail!(
                 "MangaDex ping returned HTTP {}: {}",
                 status.as_u16(),
@@ -1550,6 +1580,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_cover_cache_sanitizes_traversal_manga_id() {
+        let temp_dir = tempfile::tempdir().expect("Create temp dir");
+        let malicious_id = "../../outside/evil";
+        let expected_path = cover_cache_path(temp_dir.path(), PRIMARY_SOURCE_ID, malicious_id);
+        assert_eq!(expected_path.parent(), Some(temp_dir.path()));
+
+        write_file_atomic(&expected_path, b"safe bytes")
+            .await
+            .expect("Atomic write should succeed");
+
+        let provider = MangaDexProvider::new();
+        let result_path = provider
+            .download_cover_to_cache(malicious_id, "https://example.com/cover.jpg", temp_dir.path())
+            .await
+            .expect("Should resolve sanitized cache path inside cache_dir");
+
+        assert_eq!(result_path, expected_path);
+        assert_eq!(result_path.parent(), Some(temp_dir.path()));
+    }
+
+    #[tokio::test]
     async fn test_rate_limiter_timing() {
         let provider = MangaDexProvider::new();
         let start = Instant::now();
@@ -1827,6 +1878,21 @@ pub(crate) mod tests {
         assert_eq!(
             items[1].updated_at.as_deref(),
             Some("2025-02-01T08:15:00+00:00")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cover_rate_limit_does_not_wait_on_api_rate_limit() {
+        let provider = MangaDexProvider::new();
+        let _api_guard = provider.last_request.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            provider.cover_rate_limit(),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "cover_rate_limit must not contend on API last_request mutex"
         );
     }
 }
