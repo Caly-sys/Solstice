@@ -12,7 +12,7 @@ Written in Rust with Iced. No WebView.
 [![MangaDex](https://img.shields.io/badge/Source-MangaDex-purple?style=flat-square)](https://mangadex.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-[Features](#-features) • [Getting started](#-getting-started) • [Usage](#-usage) • [Shortcuts](#-keyboard-shortcuts) • [Known issues](#-known-issues)
+[Features](#features) • [Getting started](#getting-started) • [Usage](#usage) • [Shortcuts](#keyboard-shortcuts) • [Known issues](#known-issues)
 
 <br>
 
@@ -23,9 +23,9 @@ Written in Rust with Iced. No WebView.
 > [!NOTE]
 > Solstice v0.4.0 — pure-Rust desktop reader with multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/EPUB support, Long-Strip mode, persistent download queue, and progress-safe library indexing.
 
-## ✨ Features
+## Features
 
-### 🌐 Online & Multi-Source
+### Online & Multi-Source
 
 - Browse discovery shelves (Continue Reading, Most Follows, Most Popular, Latest Updates, Manhwa Spotlight, Top Rated) or search [MangaDex](https://mangadex.org)
 - Add, test, enable/disable, and switch between custom sources (**Suwayomi-Server**, **OPDS 1.2 / 2.0**, and **JSON Manifests**) in **Settings**, with MangaDex pinned as the primary source
@@ -33,29 +33,29 @@ Written in Rust with Iced. No WebView.
 - Download one or many chapters as `.cbz`
 - Pause, resume, and cancel downloads
 
-### 🗃️ Library
+### Library
 
 - Import a folder and have it grouped into series
 - Search, filter to unread series, and track chapter progress
 - Right-click a series or chapter to manage or delete it
 
-### 📖 Reader
+### Reader
 
 - Single page, double page, auto-spread, and **Long-Strip / Webtoon** layouts
 - Right-to-left and left-to-right reading
 - Fit page, fit width, fit height, 100% zoom, and auto-margin crop
 - On-screen page controls, edge click zones, inline retry on failed pages, chapter navigation, and fullscreen
 
-### 📁 Formats
+### Formats
 
 | Format | Status | Notes |
 | :--- | :---: | :--- |
-| CBZ, ZIP | ✅ | JPEG, PNG, WebP, and GIF pages |
-| EPUB | ✅ | Built-in EPUB reader with TOC and chapter progress |
-| CBR, RAR | ❌ | Not supported yet (skipped by library scans) |
-| PDF | ❌ | Not supported yet (skipped by library scans) |
+| CBZ, ZIP | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | JPEG, PNG, WebP, and GIF pages |
+| EPUB | ![Supported](https://img.shields.io/badge/Supported-10b981?style=flat-square) | Built-in EPUB reader with TOC and chapter progress |
+| CBR, RAR | ![Planned](https://img.shields.io/badge/Planned-64748b?style=flat-square) | Not supported yet (skipped by library scans) |
+| PDF | ![Planned](https://img.shields.io/badge/Planned-64748b?style=flat-square) | Not supported yet (skipped by library scans) |
 
-## 🚀 Getting started
+## Getting started
 
 You need:
 
@@ -74,7 +74,7 @@ cargo run --release
 
 The compiled program is in `target/release/` (`solstice.exe` on Windows).
 
-## 📚 Usage
+## Usage
 
 ### Reading online
 
@@ -102,7 +102,7 @@ Manga/
 - Files placed directly in the selected folder are grouped by file name.
 - Chapter numbers come from `Ch. N`, `Chapter N`, `Vol. N`, or `Title - N`. Other names count as chapter 1.
 
-## 🎮 Keyboard shortcuts
+## Keyboard shortcuts
 
 | Action | Keys |
 | :--- | :--- |
@@ -118,12 +118,12 @@ Manga/
 
 To swap <kbd>←</kbd> and <kbd>→</kbd>, choose **Inverted** under **Arrow Keys Navigation** in Settings.
 
-## 🐛 Known issues
+## Known issues
 
 - **CBR / PDF**: `.cbr` and `.pdf` files are not supported yet and are excluded from library scans and file dialogs.
 - **EPUB styling**: EPUB chapters are rendered as plain formatted text with TOC navigation rather than full HTML/CSS layout.
 
-## 🛠️ Development
+## Development
 
 ```bash
 cargo test
@@ -153,7 +153,7 @@ Downloads are saved as `downloads/<Series Title>/Ch. <number>.cbz`.
 
 </details>
 
-## 💜 Credits
+## Credits
 
 - [MangaDex](https://mangadex.org) and its scanlation groups, for the content and public API
 - [Iced](https://github.com/iced-rs/iced), [Tokio](https://tokio.rs), [rusqlite](https://github.com/rusqlite/rusqlite), and [image-rs](https://github.com/image-rs/image)
@@ -161,6 +161,6 @@ Downloads are saved as `downloads/<Series Title>/Ch. <number>.cbz`.
 
 Solstice is an independent project and is not affiliated with MangaDex.
 
-## 📄 License
+## License
 
 [MIT](LICENSE) © 2026 Caly-sys
