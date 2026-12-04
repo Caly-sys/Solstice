@@ -278,6 +278,16 @@ impl JsonManifestSource {
         }
     }
 
+    fn is_unpaginated_catalog(&self) -> bool {
+        let tmpl = self
+            .manifest
+            .endpoints
+            .popular
+            .as_deref()
+            .or(self.manifest.endpoints.latest.as_deref());
+        tmpl.is_some_and(|t| !t.contains("{page}") && !t.contains("{offset}"))
+    }
+
     fn get_cached_item(&self, manga_id: &str) -> Option<RemoteManga> {
         self.item_cache
             .lock()
@@ -547,7 +557,8 @@ impl MangaSource for JsonManifestSource {
                 .endpoints
                 .search
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
+                .is_some_and(|s| !s.trim().is_empty())
+                || self.is_unpaginated_catalog(),
             supports_pagination: true,
         }
     }
@@ -611,6 +622,7 @@ impl MangaSource for JsonManifestSource {
         }
         .ok_or_else(|| anyhow::anyhow!("Manifest has no matching endpoint"))?;
 
+        let tmpl_unpaginated = !tmpl.contains("{page}") && !tmpl.contains("{offset}");
         let page = (offset / limit.max(1)) + 1;
         let url = expand_template(
             &self.manifest.base_url,
@@ -623,8 +635,18 @@ impl MangaSource for JsonManifestSource {
             ],
         )?;
         let val = self.get_json(&url).await?;
-        let (items, total) = self.parse_catalog_value(&val)?;
+        let (mut items, mut total) = self.parse_catalog_value(&val)?;
         self.cache_items(&items);
+        if tmpl_unpaginated {
+            if !query.is_empty() && self.manifest.endpoints.search.is_none() {
+                let q_lower = query.to_ascii_lowercase();
+                items.retain(|m| m.title.to_ascii_lowercase().contains(&q_lower));
+                total = items.len();
+            } else if total == items.len() {
+                total = items.len();
+            }
+            items = items.into_iter().skip(offset).take(limit.max(1)).collect();
+        }
         Ok((items, total))
     }
 
@@ -997,6 +1019,85 @@ mod tests {
         assert_eq!(detail.item.description, "Synopsis from page 2");
         assert_eq!(detail.chapters.len(), 1);
         assert_eq!(detail.chapters[0].id, "ch-1");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_unpaginated_json_catalog_slices_and_searches_locally() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{
+                        "comics": [
+                            { "slug": "c1", "title": "Crimson Echo", "thumbnail": "/c1.jpg" },
+                            { "slug": "c2", "title": "Solar Drift", "thumbnail": "/c2.jpg" },
+                            { "slug": "c3", "title": "Crimson Dawn", "thumbnail": "/c3.jpg" }
+                        ]
+                    }"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let pizza_manifest = r#"{
+            "name": "PizzaReader Test",
+            "base_url": "https://pizza.example.com",
+            "endpoints": {
+                "popular": "/api/comics",
+                "chapters": "/api/comics/{id}",
+                "pages": "/api{chapter_id}"
+            },
+            "selectors": {
+                "items_path": "comics",
+                "id_path": "slug",
+                "title_path": "title",
+                "cover_path": "thumbnail",
+                "chapter_items_path": "comic.chapters",
+                "chapter_id_path": "url",
+                "chapter_number_path": "chapter",
+                "pages_path": "chapter.pages"
+            }
+        }"#;
+        let cfg = CustomSourceConfig {
+            id: "pizza-test".to_string(),
+            name: "PizzaReader Test".to_string(),
+            kind: SourceKind::JsonManifest,
+            base_url: format!("http://{addr}"),
+            auth: SourceAuth::None,
+            manifest_json: Some(pizza_manifest.to_string()),
+            enabled: true,
+        };
+        let src = JsonManifestSource::new(&cfg).unwrap();
+        assert!(src.capabilities().supports_search);
+
+        let (p2, total) = src.fetch_catalog(&CatalogFilter::default(), 2, 2).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].id, "c3");
+
+        let q = CatalogFilter {
+            query: Some("crimson".to_string()),
+            ..Default::default()
+        };
+        let (matched, mtotal) = src.fetch_catalog(&q, 10, 0).await.unwrap();
+        assert_eq!(mtotal, 2);
+        assert_eq!(matched.len(), 2);
 
         server.abort();
     }

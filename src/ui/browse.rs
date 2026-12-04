@@ -811,25 +811,26 @@ impl BrowseView {
 
         switcher_row = switcher_row.push(container(icons::icon_sliders_colored(
             11.0,
-            if self.source_dropdown_open {
-                theme::ACCENT_LAVENDER
-            } else {
-                theme::TEXT_MUTED
-            },
+            theme::ACCENT_LAVENDER,
         )));
 
         let source_btn = button(switcher_row)
-            .style(if self.source_dropdown_open {
-                theme::active_tab_button
-            } else {
-                theme::celestial_button
-            })
+            .style(theme::celestial_button)
             .padding(iced::Padding {
                 top: 4.0,
                 bottom: 4.0,
                 left: 8.0,
                 right: 8.0,
             })
+            .on_press(BrowseMessage::OpenManageSources);
+
+        let quick_switch_btn = button(icons::icon_chevron_right(13.0))
+            .style(if self.source_dropdown_open {
+                theme::active_tab_button
+            } else {
+                theme::ghost_button
+            })
+            .padding(5)
             .on_press(BrowseMessage::ToggleSourceDropdown);
 
         let refresh_btn = button(icons::icon_refresh_colored(14.0, theme::ICON_INACTIVE))
@@ -837,7 +838,10 @@ impl BrowseView {
             .padding(5)
             .on_press(BrowseMessage::RefreshDiscovery);
 
-        bar_row = bar_row.push(source_btn).push(refresh_btn);
+        bar_row = bar_row
+            .push(source_btn)
+            .push(quick_switch_btn)
+            .push(refresh_btn);
 
         container(bar_row)
             .width(Length::Fill)
@@ -1411,11 +1415,15 @@ impl BrowseView {
 
         if let Some(ref err) = self.error_message {
             if self.catalog_items.is_empty() {
+                let source_name = self
+                    .active_source_summary()
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("source");
                 return container(
                     column![
                         icons::icon_x_colored(32.0, theme::ACCENT_DANGER),
                         Space::with_height(Length::Fixed(8.0)),
-                        text("Could not load catalog from MangaDex")
+                        text(format!("Could not load catalog from {source_name}"))
                             .size(15)
                             .color(theme::TEXT_PRIMARY),
                         text(err).size(12).color(theme::TEXT_MUTED),

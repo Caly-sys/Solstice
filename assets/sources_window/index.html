@@ -1,0 +1,1916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solstice — Sources</title>
+  <style>
+    :root {
+      --bg-canvas: #111017;
+      --bg-chrome: #171520;
+      --bg-recessed: #12101A;
+      --bg-tags-box: #13111C;
+      --bg-chip: #1B1826;
+      --bg-card: #1D1B28;
+      --bg-card-hover: #242133;
+      --card-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      --card-border: rgba(255, 255, 255, 0.04);
+      --card-border-hover: rgba(255, 255, 255, 0.09);
+      --text-primary: #F3F2F8;
+      --text-secondary: #C4C0D6;
+      --text-muted: #938DA9;
+      --text-tag: #A09BB3;
+      --accent: #8B5CF6;
+      --accent-lavender: #C4B5FD;
+      --accent-fill: #7C3AED;
+      --accent-hover: #6D28D9;
+      --accent-soft: rgba(139, 92, 246, 0.14);
+      --success: #34D399;
+      --danger: #F87171;
+      --radius: 4px;
+      --radius-chip: 3px;
+      --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    ::selection {
+      background: rgba(139, 92, 246, 0.35);
+      color: #FFFFFF;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      background: var(--bg-canvas);
+    }
+
+    /* Calm Slim Top Bar (44px) */
+    .topbar {
+      height: 44px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 0 14px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      flex-shrink: 0;
+    }
+
+    .brand-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .brand-svg {
+      color: var(--accent-lavender);
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .brand-label {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .active-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 9px;
+      background: var(--bg-recessed);
+      border-radius: var(--radius);
+      max-width: 210px;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 2px;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .active-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sync-group {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 190px;
+      height: 29px;
+      background: var(--bg-recessed);
+      border: 1px solid rgba(255, 255, 255, 0.04);
+      border-radius: var(--radius);
+      padding: 0 3px 0 9px;
+      transition: border-color 0.14s ease;
+    }
+
+    .sync-group:focus-within {
+      border-color: rgba(139, 92, 246, 0.55);
+    }
+
+    .sync-group input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      outline: none;
+      user-select: text;
+    }
+
+    .sync-group input::placeholder {
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+    }
+
+    .sync-btn {
+      height: 23px;
+      padding: 0 10px;
+      border: none;
+      border-radius: var(--radius-chip);
+      background: var(--accent-fill);
+      color: #FFFFFF;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease;
+    }
+
+    .sync-btn:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .sync-btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    /* Close on Select Checkbox */
+    .chk-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .chk-wrap input[type="checkbox"] {
+      position: absolute;
+      opacity: 0;
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+
+    .chk-box {
+      width: 14px;
+      height: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: var(--radius-chip);
+      background: var(--bg-recessed);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFFFFF;
+      flex-shrink: 0;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .chk-wrap input:checked + .chk-box {
+      background: var(--accent-fill);
+      border-color: var(--accent);
+    }
+
+    .chk-wrap input:focus-visible + .chk-box {
+      outline: 1px solid var(--accent-lavender);
+      outline-offset: 2px;
+    }
+
+    /* Main Workspace */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+
+    /* Clean HakuNeko Left Sidebar */
+    .sidebar {
+      width: 218px;
+      flex-shrink: 0;
+      background: var(--bg-chrome);
+      border-right: 1px solid rgba(255, 255, 255, 0.04);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 10px;
+      gap: 12px;
+    }
+
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+      height: 30px;
+      background: var(--bg-recessed);
+      border: 1px solid rgba(255, 255, 255, 0.04);
+      border-radius: var(--radius);
+      transition: border-color 0.14s ease;
+    }
+
+    .search-box:focus-within {
+      border-color: rgba(139, 92, 246, 0.55);
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 8px;
+      color: var(--text-muted);
+      pointer-events: none;
+      display: flex;
+    }
+
+    .search-box input {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      padding: 0 26px 0 28px;
+      outline: none;
+      user-select: text;
+    }
+
+    .search-box input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .clear-search-btn {
+      position: absolute;
+      right: 4px;
+      width: 20px;
+      height: 20px;
+      border: none;
+      border-radius: var(--radius-chip);
+      background: transparent;
+      color: var(--text-muted);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .clear-search-btn.visible {
+      display: inline-flex;
+    }
+
+    .clear-search-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-primary);
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      height: 31px;
+      padding: 0 9px;
+      border: none;
+      border-radius: var(--radius);
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-primary);
+    }
+
+    .nav-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-lavender);
+      font-weight: 600;
+    }
+
+    .nav-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .mono-count {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .nav-btn.active .mono-count {
+      color: var(--accent-lavender);
+    }
+
+    /* Recessed HakuNeko Tag Container */
+    .tags-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-height: 0;
+    }
+
+    .tags-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .tags-clear-link {
+      border: none;
+      background: transparent;
+      color: var(--accent-lavender);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      cursor: pointer;
+      padding: 1px 4px;
+      border-radius: var(--radius-chip);
+    }
+
+    .tags-clear-link:hover {
+      background: var(--accent-soft);
+    }
+
+    .tags-panel {
+      background: var(--bg-tags-box);
+      border-radius: var(--radius);
+      padding: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-content: flex-start;
+    }
+
+    .tag-chip {
+      border: none;
+      border-radius: var(--radius-chip);
+      background: var(--bg-chip);
+      color: var(--text-tag);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      line-height: 1.35;
+      padding: 2px 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .tag-chip:hover {
+      background: #252136;
+      color: var(--text-primary);
+    }
+
+    .tag-chip.active {
+      background: var(--accent-fill);
+      color: #FFFFFF;
+      font-weight: 500;
+    }
+
+    .tag-chip-count {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      opacity: 0.72;
+    }
+
+    .tag-chip.active .tag-chip-count {
+      opacity: 0.9;
+    }
+
+    /* Main Content Pane */
+    .main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 11px;
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      box-shadow: var(--card-shadow);
+      border: 1px solid var(--card-border);
+      font-size: 12px;
+      user-select: text;
+    }
+
+    .banner.info {
+      color: var(--text-primary);
+      background: rgba(139, 92, 246, 0.11);
+    }
+
+    .banner.success {
+      color: var(--success);
+      background: rgba(52, 211, 153, 0.09);
+    }
+
+    .banner.error {
+      color: var(--danger);
+      background: rgba(248, 113, 113, 0.10);
+    }
+
+    /* Connector Grid & Compact HakuNeko Cards */
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 2px 0;
+    }
+
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      align-items: start;
+    }
+
+    @media (max-width: 760px) {
+      .cards-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .connector-card {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-height: 58px;
+      padding: 9px 11px;
+      background: var(--bg-card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      box-shadow: var(--card-shadow);
+      cursor: pointer;
+      min-width: 0;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .connector-card:hover {
+      background: var(--bg-card-hover);
+      border-color: var(--card-border-hover);
+    }
+
+    .connector-card.is-disabled {
+      opacity: 0.68;
+    }
+
+    /* Pinned MangaDex Row */
+    .connector-card.pinned-primary {
+      width: 100%;
+      box-shadow: inset 2px 0 0 var(--accent), var(--card-shadow);
+    }
+
+    /* 38x38 Tinted Monogram / Icon Tile */
+    .icon-tile {
+      width: 38px;
+      height: 38px;
+      border-radius: var(--radius);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+      overflow: hidden;
+      background: rgba(139, 92, 246, 0.14);
+      color: #C4B5FD;
+    }
+
+    .icon-tile.tint-primary { background: rgba(139, 92, 246, 0.19); color: #DDD6FE; }
+    .icon-tile.tint-madara { background: rgba(99, 102, 241, 0.17); color: #A5B4FC; }
+    .icon-tile.tint-themesia { background: rgba(20, 184, 166, 0.16); color: #5EEAD4; }
+    .icon-tile.tint-css { background: rgba(56, 189, 248, 0.15); color: #7DD3FC; }
+    .icon-tile.tint-json { background: rgba(245, 158, 11, 0.16); color: #FCD34D; }
+    .icon-tile.tint-opds { background: rgba(52, 211, 153, 0.15); color: #6EE7B7; }
+    .icon-tile.tint-suwayomi { background: rgba(244, 114, 182, 0.15); color: #F9A8D4; }
+
+    .icon-tile img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .card-middle {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .card-line-1 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+      min-height: 24px;
+    }
+
+    .card-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .card-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .inline-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .inline-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .inline-status.active {
+      color: var(--accent-lavender);
+    }
+
+    .inline-status.active .inline-dot {
+      background: var(--accent);
+    }
+
+    .inline-status.installed {
+      color: var(--success);
+    }
+
+    .inline-status.installed .inline-dot {
+      background: var(--success);
+    }
+
+    .inline-status.off {
+      color: var(--text-muted);
+    }
+
+    .inline-status.off .inline-dot {
+      background: var(--text-muted);
+    }
+
+    .card-line-2 {
+      display: flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 4px;
+      overflow: hidden;
+      min-height: 17px;
+    }
+
+    .card-tag {
+      background: #13111B;
+      color: var(--text-tag);
+      font-size: 11px;
+      line-height: 1.3;
+      padding: 1px 6px;
+      border-radius: var(--radius-chip);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .card-test-line {
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+    }
+
+    .card-test-line.ok {
+      color: var(--success);
+    }
+
+    .card-test-line.err {
+      color: var(--danger);
+    }
+
+    /* Top-Right Action Icon Strip */
+    .card-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .icon-action {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: var(--radius-chip);
+      background: transparent;
+      color: var(--text-secondary);
+      opacity: 0.55;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+
+    .connector-card:hover .icon-action {
+      opacity: 0.85;
+    }
+
+    .icon-action:hover:not(:disabled) {
+      opacity: 1 !important;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-primary);
+    }
+
+    .icon-action.is-active-use {
+      opacity: 1;
+      color: var(--accent-lavender);
+    }
+
+    .icon-action.is-power-on {
+      color: var(--success);
+    }
+
+    .icon-action.is-danger:hover:not(:disabled) {
+      background: rgba(248, 113, 113, 0.14);
+      color: var(--danger);
+    }
+
+    .icon-action:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    .quiet-use-btn {
+      height: 25px;
+      padding: 0 10px;
+      border: none;
+      border-radius: var(--radius-chip);
+      background: rgba(139, 92, 246, 0.16);
+      color: var(--accent-lavender);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .quiet-use-btn:hover {
+      background: var(--accent-fill);
+      color: #FFFFFF;
+    }
+
+    .quiet-active-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent-lavender);
+      padding: 0 6px;
+    }
+
+    /* Buttons & Elevated Add Custom Form */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 29px;
+      padding: 0 12px;
+      border-radius: var(--radius);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      background: var(--bg-chip);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-card-hover);
+      color: var(--text-primary);
+    }
+
+    .btn-primary {
+      background: var(--accent-fill);
+      border-color: transparent;
+      color: #FFFFFF;
+      font-weight: 600;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      color: #FFFFFF;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-primary);
+    }
+
+    .form-card {
+      background: var(--bg-card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      box-shadow: var(--card-shadow);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    .form-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .form-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 11px;
+    }
+
+    @media (max-width: 720px) {
+      .form-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field.full {
+      grid-column: 1 / -1;
+    }
+
+    .field label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .field input[type="text"],
+    .field input[type="url"],
+    .field input[type="password"],
+    .field select,
+    .field textarea {
+      width: 100%;
+      background: var(--bg-recessed);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: var(--radius);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      padding: 7px 10px;
+      outline: none;
+      user-select: text;
+      transition: border-color 0.14s ease;
+    }
+
+    .field input[type="url"] {
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .field input:focus,
+    .field select:focus,
+    .field textarea:focus {
+      border-color: rgba(139, 92, 246, 0.6);
+    }
+
+    .field textarea {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      min-height: 150px;
+      resize: vertical;
+      line-height: 1.45;
+    }
+
+    .kind-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .kind-tabs .btn {
+      height: 27px;
+      padding: 0 10px;
+      font-size: 11.5px;
+    }
+
+    .hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .form-footer {
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      padding-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .footer-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .empty-state {
+      background: var(--bg-card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      box-shadow: var(--card-shadow);
+      padding: 26px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12.5px;
+    }
+
+    /* Subtle Dark Scrollbars */
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.10); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.18); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-svg" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+          </svg>
+        </span>
+        <span class="brand-label">Sources</span>
+      </div>
+
+      <div class="active-indicator" title="Currently active source">
+        <span class="status-dot"></span>
+        <span class="active-name" id="activeSourceText">MangaDex</span>
+      </div>
+
+      <div class="sync-group">
+        <input type="url" id="catalogUrlInput" placeholder="Catalog repository URL (https://.../catalog.json)" />
+        <button class="sync-btn" id="syncBtn" title="Sync remote connector catalog">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+            <path d="M3 3v5h5"></path>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+            <path d="M16 16h5v5"></path>
+          </svg>
+          <span id="syncBtnText">Sync</span>
+        </button>
+      </div>
+
+      <label class="chk-wrap">
+        <input type="checkbox" id="closeOnSelectChk" checked />
+        <span class="chk-box" aria-hidden="true">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+        </span>
+        <span>Close on select</span>
+      </label>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+          </span>
+          <input type="text" id="searchInput" placeholder="Search connectors..." />
+          <button type="button" class="clear-search-btn" id="clearSearchBtn" title="Clear search" aria-label="Clear search">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 6 6 18"></path>
+              <path d="m6 6 12 12"></path>
+            </svg>
+          </button>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-btn active" data-scope="all" id="scopeAllBtn">
+            <span class="nav-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
+              <span>All Sources</span>
+            </span>
+            <span class="mono-count" id="countAll">1</span>
+          </button>
+          <button class="nav-btn" data-scope="installed" id="scopeInstalledBtn">
+            <span class="nav-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"></path></svg>
+              <span>Installed</span>
+            </span>
+            <span class="mono-count" id="countInstalled">1</span>
+          </button>
+          <button class="nav-btn" data-scope="custom" id="scopeCustomBtn">
+            <span class="nav-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>
+              <span>Add Custom</span>
+            </span>
+          </button>
+        </nav>
+
+        <div class="tags-block" id="tagsSection">
+          <div class="tags-heading">
+            <span>Tags</span>
+            <button type="button" class="tags-clear-link" id="clearTagBtn" style="display:none;">Clear</button>
+          </div>
+          <div class="tags-panel" id="tagsContainer"></div>
+        </div>
+      </aside>
+
+      <main class="main" id="mainScroll">
+        <div id="bannersContainer"></div>
+        <div id="primaryContainer"></div>
+        <div id="contentContainer"></div>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    const ICON_PLAY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
+    const ICON_PLUS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>`;
+    const ICON_PULSE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>`;
+    const ICON_EDIT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`;
+    const ICON_POWER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>`;
+    const ICON_TRASH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`;
+
+    const IGNORED_CARD_TAGS = new Set(["css", "hakuneko", "html"]);
+    const LANGUAGE_ORDER = [
+      "english", "indonesian", "japanese", "spanish", "french",
+      "italian", "thai", "turkish", "arabic", "multi-lingual"
+    ];
+
+    const DEFAULT_JSON_MANIFEST = JSON.stringify({
+      name: "Custom JSON Catalog",
+      base_url: "https://example.org/api",
+      endpoints: {
+        popular: "/popular?page={page}",
+        latest: "/latest?page={page}",
+        search: "/search?q={query}&page={page}",
+        chapters: "/manga/{id}/chapters",
+        pages: "/chapters/{chapter_id}/pages"
+      },
+      selectors: {
+        items_path: "data",
+        id_path: "id",
+        title_path: "title",
+        cover_path: "cover",
+        pages_path: "pages",
+        page_url_path: "url"
+      }
+    }, null, 2);
+
+    const PRESET_TEMPLATES = {
+      WordPressMadara: JSON.stringify({
+        preset: "WordPressMadara",
+        use_ajax_chapters: true
+      }, null, 2),
+      WordPressMangaStream: JSON.stringify({
+        preset: "WordPressMangaStream"
+      }, null, 2),
+      CustomCss: JSON.stringify({
+        preset: "CustomCss",
+        catalog_path: "/manga?page={page}",
+        search_path: "/?s={query}",
+        card_selector: ".manga-card",
+        title_selector: ".title",
+        link_selector: "a",
+        cover_selector: "img",
+        description_selector: ".summary",
+        chapter_selector: ".chapter-list a",
+        page_selector: ".reader-pages img",
+        page_attr: "data-src"
+      }, null, 2)
+    };
+
+    const ui = {
+      scope: "all", // "all" | "installed" | "custom"
+      search: "",
+      activeTag: null,
+      closeOnSelect: true,
+      state: {
+        active_source_id: "mangadex",
+        installed_sources: [],
+        catalog: { version: 2, name: "", updated_at: "", sources: [] },
+        catalog_repo_url: "",
+        is_syncing_catalog: false,
+        sync_status: null,
+        sync_error: null,
+        test_results: {},
+        status_banner: null,
+        error_banner: null
+      },
+      form: resetFormState()
+    };
+
+    function resetFormState() {
+      return {
+        editingId: null,
+        hasCredentials: false,
+        initialAuthKind: "none",
+        name: "",
+        kind: "HtmlTemplate",
+        base_url: "",
+        authKind: "none",
+        username: "",
+        password: "",
+        token: "",
+        apiKeyHeader: "X-API-Key",
+        apiKeyValue: "",
+        manifest_json: PRESET_TEMPLATES.WordPressMadara
+      };
+    }
+
+    function sendIpc(payload) {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(payload));
+      }
+    }
+
+    window.__SOLSTICE_SET_STATE__ = function(nextState) {
+      if (!nextState) return;
+      const urlInput = document.getElementById("catalogUrlInput");
+      const prevSyncUrl = urlInput ? urlInput.value : "";
+      ui.state = nextState;
+      if (urlInput && !prevSyncUrl && nextState.catalog_repo_url) {
+        urlInput.value = nextState.catalog_repo_url;
+      }
+      render();
+    };
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function monogramOf(name) {
+      const words = String(name || "?")
+        .trim()
+        .split(/\s+/)
+        .map(w => w.replace(/^[^A-Za-z0-9]+/, ""))
+        .filter(Boolean);
+      if (words.length >= 2) {
+        return (words[0][0] + words[1][0]).toUpperCase();
+      }
+      return (words[0] || "??").slice(0, 2).toUpperCase();
+    }
+
+    function installedMap() {
+      const map = new Map();
+      for (const s of ui.state.installed_sources || []) {
+        map.set(s.id, s);
+      }
+      return map;
+    }
+
+    function activeSourceName() {
+      if (ui.state.active_source_id === "mangadex") return "MangaDex";
+      const found = (ui.state.installed_sources || []).find(s => s.id === ui.state.active_source_id);
+      return found ? found.name : ui.state.active_source_id;
+    }
+
+    function kindEngineLabel(kind, manifestJson) {
+      if (kind === "HtmlTemplate") {
+        try {
+          const parsed = manifestJson ? JSON.parse(manifestJson) : null;
+          if (parsed && parsed.preset === "WordPressMangaStream") return "themesia";
+          if (parsed && parsed.preset === "CustomCss") return "html";
+          return "madara";
+        } catch (_) {
+          return "html";
+        }
+      }
+      if (kind === "JsonManifest") return "json";
+      if (kind === "Opds") return "opds";
+      if (kind === "Suwayomi") return "suwayomi";
+      return String(kind || "").toLowerCase();
+    }
+
+    function tintClassOf(kind, manifestJson) {
+      if (kind === "MangaDex") return "tint-primary";
+      if (kind === "JsonManifest") return "tint-json";
+      if (kind === "Opds") return "tint-opds";
+      if (kind === "Suwayomi") return "tint-suwayomi";
+      if (kind === "HtmlTemplate") {
+        const engine = kindEngineLabel(kind, manifestJson);
+        if (engine === "themesia") return "tint-themesia";
+        if (engine === "madara") return "tint-madara";
+        return "tint-css";
+      }
+      return "tint-madara";
+    }
+
+    function collectCombinedCards() {
+      const byId = new Map();
+      const installed = installedMap();
+      const cards = [];
+
+      for (const entry of (ui.state.catalog && ui.state.catalog.sources) || []) {
+        const inst = installed.get(entry.id) || null;
+        byId.set(entry.id, true);
+        const tags = Array.isArray(entry.tags) ? entry.tags : [];
+        cards.push({
+          id: entry.id,
+          name: inst ? inst.name : entry.name,
+          base_url: inst ? inst.base_url : entry.base_url,
+          kind: inst ? inst.kind : entry.kind,
+          manifest_json: inst ? inst.manifest_json : entry.manifest_json,
+          language: entry.language || "",
+          description: entry.description || "",
+          icon_url: entry.icon_url || null,
+          tags,
+          installed: inst,
+          inCatalog: true
+        });
+      }
+
+      for (const inst of ui.state.installed_sources || []) {
+        if (inst.is_primary || inst.id === "mangadex" || byId.has(inst.id)) continue;
+        const engineTag = kindEngineLabel(inst.kind, inst.manifest_json);
+        cards.push({
+          id: inst.id,
+          name: inst.name,
+          base_url: inst.base_url,
+          kind: inst.kind,
+          manifest_json: inst.manifest_json,
+          language: "",
+          description: "User-configured custom source connector.",
+          icon_url: null,
+          tags: [engineTag].filter(t => t && !IGNORED_CARD_TAGS.has(t)),
+          installed: inst,
+          inCatalog: false
+        });
+      }
+
+      return cards;
+    }
+
+    function matchesSearchAndTag(card) {
+      if (ui.activeTag) {
+        const hasTag = (card.tags || []).some(t => String(t).trim().toLowerCase() === ui.activeTag);
+        if (!hasTag) return false;
+      }
+      const q = ui.search.trim().toLowerCase();
+      if (q) {
+        const hay = [
+          card.name,
+          card.base_url,
+          card.description,
+          card.language,
+          kindEngineLabel(card.kind, card.manifest_json),
+          ...(card.tags || [])
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }
+
+    function deduplicatedCardTags(card) {
+      const seen = new Set();
+      const out = [];
+
+      const pushTag = (raw) => {
+        const clean = String(raw || "").trim();
+        const key = clean.toLowerCase();
+        if (!key || IGNORED_CARD_TAGS.has(key) || seen.has(key)) return;
+        seen.add(key);
+        out.push(key);
+      };
+
+      if (card.language) pushTag(card.language);
+      for (const t of card.tags || []) {
+        if (out.length >= 4) break;
+        pushTag(t);
+      }
+
+      if (out.length === 0) {
+        const fallback = kindEngineLabel(card.kind, card.manifest_json);
+        if (fallback) out.push(fallback);
+      }
+      return out.slice(0, 4);
+    }
+
+    function renderSidebar(allCards) {
+      const installedNonPrimary = (ui.state.installed_sources || []).filter(
+        s => !s.is_primary && s.id !== "mangadex"
+      );
+
+      document.getElementById("countAll").textContent = String(allCards.length + 1);
+      document.getElementById("countInstalled").textContent = String(1 + installedNonPrimary.length);
+
+      for (const btn of document.querySelectorAll(".nav-btn")) {
+        btn.classList.toggle("active", btn.dataset.scope === ui.scope);
+      }
+
+      const tagCounts = new Map();
+      for (const c of allCards) {
+        for (const raw of c.tags || []) {
+          const norm = String(raw || "").trim().toLowerCase();
+          if (!norm || IGNORED_CARD_TAGS.has(norm)) continue;
+          tagCounts.set(norm, (tagCounts.get(norm) || 0) + 1);
+        }
+      }
+
+      if (ui.activeTag && !tagCounts.has(ui.activeTag)) {
+        ui.activeTag = null;
+      }
+
+      const clearTagBtn = document.getElementById("clearTagBtn");
+      clearTagBtn.style.display = ui.activeTag ? "inline-flex" : "none";
+
+      const langOrder = new Map(LANGUAGE_ORDER.map((l, idx) => [l, idx]));
+      const sortedTags = Array.from(tagCounts.keys()).sort((a, b) => {
+        const ia = langOrder.has(a) ? langOrder.get(a) : 999;
+        const ib = langOrder.has(b) ? langOrder.get(b) : 999;
+        if (ia !== ib) return ia - ib;
+        return a.localeCompare(b);
+      });
+
+      const container = document.getElementById("tagsContainer");
+      const allActive = ui.activeTag === null ? "active" : "";
+      let html = `<button type="button" class="tag-chip ${allActive}" data-tag="">
+        <span>All</span><span class="tag-chip-count">${allCards.length}</span>
+      </button>`;
+
+      for (const tag of sortedTags) {
+        const active = ui.activeTag === tag ? "active" : "";
+        html += `<button type="button" class="tag-chip ${active}" data-tag="${esc(tag)}" title="Filter by ${esc(tag)}">
+          <span>${esc(tag)}</span><span class="tag-chip-count">${tagCounts.get(tag)}</span>
+        </button>`;
+      }
+
+      container.innerHTML = html;
+
+      for (const chip of container.querySelectorAll(".tag-chip")) {
+        chip.addEventListener("click", () => {
+          const next = chip.dataset.tag || null;
+          ui.activeTag = ui.activeTag === next ? null : next;
+          if (ui.scope === "custom") ui.scope = "all";
+          render();
+        });
+      }
+    }
+
+    function renderBanners() {
+      const container = document.getElementById("bannersContainer");
+      const items = [];
+      if (ui.state.error_banner) {
+        items.push(`<div class="banner error">${esc(ui.state.error_banner)}</div>`);
+      }
+      if (ui.state.sync_error) {
+        items.push(`<div class="banner error">Catalog sync: ${esc(ui.state.sync_error)}</div>`);
+      } else if (ui.state.sync_status) {
+        items.push(`<div class="banner success">${esc(ui.state.sync_status)}</div>`);
+      }
+      if (ui.state.status_banner) {
+        items.push(`<div class="banner info">${esc(ui.state.status_banner)}</div>`);
+      }
+      container.innerHTML = items.join("");
+    }
+
+    function renderPrimaryMangaDex() {
+      const container = document.getElementById("primaryContainer");
+      if (ui.scope === "custom") {
+        container.innerHTML = "";
+        return;
+      }
+
+      const isActive = ui.state.active_source_id === "mangadex";
+      const rightHtml = isActive
+        ? `<span class="quiet-active-label">Active</span>`
+        : `<button type="button" class="quiet-use-btn" id="switchMangaDexBtn" title="Switch to MangaDex">${ICON_PLAY}<span>Use</span></button>`;
+
+      const statusHtml = isActive
+        ? `<span class="inline-status active"><span class="inline-dot"></span>Active</span>`
+        : `<span class="inline-status installed"><span class="inline-dot"></span>Built-in</span>`;
+
+      container.innerHTML = `
+        <div class="connector-card pinned-primary" id="pinnedMangaDexCard"
+             title="MangaDex — https://api.mangadex.org&#10;Default multi-shelf Discovery Hub, search, multi-language chapters, and streaming reader.">
+          <div class="icon-tile tint-primary">MD</div>
+          <div class="card-middle">
+            <div class="card-line-1">
+              <div class="card-title-wrap">
+                <span class="card-name">MangaDex</span>
+                ${statusHtml}
+              </div>
+              <div class="card-actions">${rightHtml}</div>
+            </div>
+            <div class="card-line-2">
+              <span class="card-tag">primary</span>
+              <span class="card-tag">multi-lingual</span>
+              <span class="card-tag">api</span>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const selectMangaDex = () => {
+        if (!isActive) {
+          sendIpc({
+            type: "select_source",
+            source_id: "mangadex",
+            close_window: ui.closeOnSelect
+          });
+        }
+      };
+
+      const cardEl = document.getElementById("pinnedMangaDexCard");
+      if (cardEl) {
+        cardEl.addEventListener("click", selectMangaDex);
+      }
+      const btn = document.getElementById("switchMangaDexBtn");
+      if (btn) {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          selectMangaDex();
+        });
+      }
+    }
+
+    function renderConnectorGrid(filteredCards) {
+      const container = document.getElementById("contentContainer");
+      const heading = ui.scope === "installed"
+        ? "Installed Connectors"
+        : "Connectors";
+
+      if (filteredCards.length === 0) {
+        container.innerHTML = `
+          <div class="section-head">
+            <span class="section-title">${heading} <span class="mono-count">0</span></span>
+          </div>
+          <div class="empty-state">No connectors matched the current filter. Clear search/tag filters or open <strong>Add Custom</strong>.</div>
+        `;
+        return;
+      }
+
+      const cardsHtml = filteredCards.map(card => {
+        const inst = card.installed;
+        const isActive = !!(inst && ui.state.active_source_id === inst.id);
+        const testKey = inst ? inst.id : card.id;
+        const testRes = (ui.state.test_results || {})[testKey] || null;
+        const tintCls = tintClassOf(card.kind, card.manifest_json);
+        const tags = deduplicatedCardTags(card);
+
+        const tooltipParts = [`${card.name} — ${card.base_url}`];
+        if (card.description) tooltipParts.push(card.description);
+        const tooltip = tooltipParts.join("\n");
+
+        const iconHtml = card.icon_url
+          ? `<img src="${esc(card.icon_url)}" alt="" onerror="this.remove();" />`
+          : esc(monogramOf(card.name));
+
+        let statusHtml = "";
+        if (inst) {
+          if (isActive) {
+            statusHtml = `<span class="inline-status active"><span class="inline-dot"></span>Active</span>`;
+          } else if (inst.enabled) {
+            statusHtml = `<span class="inline-status installed"><span class="inline-dot"></span>Installed</span>`;
+          } else {
+            statusHtml = `<span class="inline-status off"><span class="inline-dot"></span>Disabled</span>`;
+          }
+        }
+
+        const tagsHtml = tags
+          .map(t => `<span class="card-tag">${esc(t)}</span>`)
+          .join("");
+
+        let testLineHtml = "";
+        if (testRes) {
+          const cls = testRes.is_testing ? "" : (testRes.ok ? "ok" : "err");
+          testLineHtml = `<div class="card-test-line ${cls}" title="${esc(testRes.message)}">${esc(testRes.message)}</div>`;
+        }
+
+        const testing = !!(testRes && testRes.is_testing);
+        const actionsHtml = inst
+          ? `
+            <button type="button" class="icon-action ${isActive ? "is-active-use" : ""}" data-action="use" data-id="${esc(inst.id)}" title="${isActive ? "Currently active" : "Use source"}" ${isActive || !inst.enabled ? "disabled" : ""}>${ICON_PLAY}</button>
+            <button type="button" class="icon-action" data-action="test" data-id="${esc(testKey)}" data-catalog="0" title="Test connection" ${testing ? "disabled" : ""}>${ICON_PULSE}</button>
+            <button type="button" class="icon-action" data-action="edit" data-id="${esc(inst.id)}" title="Edit connector">${ICON_EDIT}</button>
+            <button type="button" class="icon-action ${inst.enabled ? "is-power-on" : ""}" data-action="toggle" data-id="${esc(inst.id)}" data-enabled="${inst.enabled ? "0" : "1"}" title="${inst.enabled ? "Disable source" : "Enable source"}">${ICON_POWER}</button>
+            <button type="button" class="icon-action is-danger" data-action="delete" data-id="${esc(inst.id)}" title="Remove source">${ICON_TRASH}</button>
+          `
+          : `
+            <button type="button" class="icon-action" data-action="install" data-id="${esc(card.id)}" title="Install / Add source">${ICON_PLUS}</button>
+            <button type="button" class="icon-action" data-action="test" data-id="${esc(testKey)}" data-catalog="1" title="Test connection" ${testing ? "disabled" : ""}>${ICON_PULSE}</button>
+          `;
+
+        return `
+          <div class="connector-card ${inst && !inst.enabled ? "is-disabled" : ""}"
+               data-card-action="${inst ? "use" : "install"}"
+               data-card-id="${esc(inst ? inst.id : card.id)}"
+               data-card-enabled="${inst ? (inst.enabled ? "1" : "0") : "1"}"
+               title="${esc(tooltip)}">
+            <div class="icon-tile ${tintCls}">${iconHtml}</div>
+            <div class="card-middle">
+              <div class="card-line-1">
+                <div class="card-title-wrap">
+                  <span class="card-name">${esc(card.name)}</span>
+                  ${statusHtml}
+                </div>
+                <div class="card-actions">${actionsHtml}</div>
+              </div>
+              <div class="card-line-2">${tagsHtml}</div>
+              ${testLineHtml}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      container.innerHTML = `
+        <div class="section-head">
+          <span class="section-title">${heading} <span class="mono-count">${filteredCards.length}</span></span>
+        </div>
+        <div class="cards-grid">${cardsHtml}</div>
+      `;
+
+      for (const cardEl of container.querySelectorAll("[data-card-action]")) {
+        cardEl.addEventListener("click", () => {
+          const mode = cardEl.dataset.cardAction;
+          const id = cardEl.dataset.cardId;
+          if (mode === "use") {
+            if (cardEl.dataset.cardEnabled === "1") {
+              sendIpc({ type: "select_source", source_id: id, close_window: ui.closeOnSelect });
+            }
+          } else {
+            sendIpc({ type: "install_catalog_source", entry_id: id });
+          }
+        });
+      }
+
+      for (const btn of container.querySelectorAll("[data-action]")) {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const action = btn.dataset.action;
+          const id = btn.dataset.id;
+          if (action === "use") {
+            sendIpc({ type: "select_source", source_id: id, close_window: ui.closeOnSelect });
+          } else if (action === "install") {
+            sendIpc({ type: "install_catalog_source", entry_id: id });
+          } else if (action === "test") {
+            sendIpc({
+              type: "test_source",
+              source_id_or_entry_id: id,
+              is_catalog: btn.dataset.catalog === "1"
+            });
+          } else if (action === "toggle") {
+            sendIpc({
+              type: "toggle_source_enabled",
+              source_id: id,
+              enabled: btn.dataset.enabled === "1"
+            });
+          } else if (action === "delete") {
+            sendIpc({ type: "delete_source", source_id: id });
+          } else if (action === "edit") {
+            const inst = (ui.state.installed_sources || []).find(s => s.id === id);
+            if (inst) {
+              ui.form = {
+                editingId: inst.id,
+                hasCredentials: !!inst.has_credentials,
+                initialAuthKind: inst.auth_kind || "none",
+                name: inst.name || "",
+                kind: inst.kind || "HtmlTemplate",
+                base_url: inst.base_url || "",
+                authKind: inst.auth_kind || "none",
+                username: "",
+                password: "",
+                token: "",
+                apiKeyHeader: "X-API-Key",
+                apiKeyValue: "",
+                manifest_json: inst.manifest_json || (inst.kind === "JsonManifest" ? DEFAULT_JSON_MANIFEST : PRESET_TEMPLATES.WordPressMadara)
+              };
+              ui.scope = "custom";
+              render();
+            }
+          }
+        });
+      }
+    }
+
+    function renderCustomForm() {
+      const f = ui.form;
+      const container = document.getElementById("contentContainer");
+      const kinds = [
+        { id: "HtmlTemplate", label: "HTML Template" },
+        { id: "Suwayomi", label: "Suwayomi" },
+        { id: "Opds", label: "OPDS Feed" },
+        { id: "JsonManifest", label: "JSON Manifest" }
+      ];
+
+      const kindButtons = kinds.map(k =>
+        `<button type="button" class="btn ${f.kind === k.id ? "btn-primary" : ""}" data-kind="${k.id}">${esc(k.label)}</button>`
+      ).join("");
+
+      let authFieldsHtml = "";
+      if (f.authKind === "basic") {
+        authFieldsHtml = `
+          <div class="field">
+            <label>Username</label>
+            <input type="text" id="fUsername" value="${esc(f.username)}" placeholder="reader" />
+          </div>
+          <div class="field">
+            <label>Password</label>
+            <input type="password" id="fPassword" value="${esc(f.password)}" placeholder="${f.hasCredentials ? "(unchanged)" : "password"}" />
+          </div>
+        `;
+      } else if (f.authKind === "bearer") {
+        authFieldsHtml = `
+          <div class="field full">
+            <label>Bearer Token</label>
+            <input type="password" id="fToken" value="${esc(f.token)}" placeholder="${f.hasCredentials ? "(unchanged — paste new token to replace)" : "Bearer token"}" />
+          </div>
+        `;
+      } else if (f.authKind === "api_key") {
+        authFieldsHtml = `
+          <div class="field">
+            <label>Header Name</label>
+            <input type="text" id="fApiHeader" value="${esc(f.apiKeyHeader)}" placeholder="X-API-Key" />
+          </div>
+          <div class="field">
+            <label>API Key Secret</label>
+            <input type="password" id="fApiVal" value="${esc(f.apiKeyValue)}" placeholder="${f.hasCredentials ? "(unchanged)" : "secret key"}" />
+          </div>
+        `;
+      }
+
+      const showManifest = f.kind === "JsonManifest" || f.kind === "HtmlTemplate";
+      const presetBar = f.kind === "HtmlTemplate"
+        ? `
+          <div class="kind-tabs">
+            <button type="button" class="btn" data-preset="WordPressMadara">Preset: Madara</button>
+            <button type="button" class="btn" data-preset="WordPressMangaStream">Preset: Themesia</button>
+            <button type="button" class="btn" data-preset="CustomCss">Preset: Custom CSS</button>
+          </div>
+        `
+        : "";
+
+      container.innerHTML = `
+        <form class="form-card" id="customSourceForm">
+          <div class="form-head">
+            <span class="form-title">${f.editingId ? "Edit Connector — " + esc(f.name) : "Add Custom Connector"}</span>
+            ${f.editingId ? `<button type="button" class="btn btn-ghost" id="resetFormBtn">New Source Instead</button>` : ""}
+          </div>
+
+          <div class="field">
+            <label>Connector Protocol</label>
+            <div class="kind-tabs">${kindButtons}</div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label>Source Name</label>
+              <input type="text" id="fName" value="${esc(f.name)}" placeholder="e.g. Home Suwayomi / Site Name" required />
+            </div>
+            <div class="field">
+              <label>Base URL (HTTP / HTTPS)</label>
+              <input type="url" id="fUrl" value="${esc(f.base_url)}" placeholder="https://example.org" required />
+            </div>
+            <div class="field full">
+              <label>Authentication</label>
+              <select id="fAuthKind">
+                <option value="none" ${f.authKind === "none" ? "selected" : ""}>None (Public)</option>
+                <option value="basic" ${f.authKind === "basic" ? "selected" : ""}>HTTP Basic Auth</option>
+                <option value="bearer" ${f.authKind === "bearer" ? "selected" : ""}>Bearer Token</option>
+                <option value="api_key" ${f.authKind === "api_key" ? "selected" : ""}>Custom API Key Header</option>
+              </select>
+              ${f.editingId && f.hasCredentials ? `<span class="hint">Saved credentials exist (never exposed to WebView). Leave blank to keep existing credentials, or choose None to clear them.</span>` : ""}
+            </div>
+            ${authFieldsHtml}
+            ${showManifest ? `
+              <div class="field full">
+                <label>${f.kind === "HtmlTemplate" ? "HTML Template Configuration (JSON)" : "JSON Manifest Definition"}</label>
+                ${presetBar}
+                <textarea id="fManifest" spellcheck="false">${esc(f.manifest_json)}</textarea>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="form-footer">
+            <div class="footer-left">
+              <button type="submit" class="btn btn-primary">${ICON_PLAY}<span>Save &amp; Use</span></button>
+              <button type="button" class="btn" id="saveOnlyBtn">Save to List</button>
+            </div>
+            <button type="button" class="btn btn-ghost" id="cancelCustomBtn">Cancel</button>
+          </div>
+        </form>
+      `;
+
+      for (const kbtn of container.querySelectorAll("[data-kind]")) {
+        kbtn.addEventListener("click", () => {
+          syncInputs();
+          f.kind = kbtn.dataset.kind;
+          if (f.kind === "JsonManifest" && (!f.manifest_json || f.manifest_json.includes('"preset"'))) {
+            f.manifest_json = DEFAULT_JSON_MANIFEST;
+          } else if (f.kind === "HtmlTemplate" && (!f.manifest_json || !f.manifest_json.includes('"preset"'))) {
+            f.manifest_json = PRESET_TEMPLATES.WordPressMadara;
+          }
+          renderCustomForm();
+        });
+      }
+
+      for (const pbtn of container.querySelectorAll("[data-preset]")) {
+        pbtn.addEventListener("click", () => {
+          f.manifest_json = PRESET_TEMPLATES[pbtn.dataset.preset] || PRESET_TEMPLATES.WordPressMadara;
+          const ta = document.getElementById("fManifest");
+          if (ta) ta.value = f.manifest_json;
+        });
+      }
+
+      function syncInputs() {
+        const elName = document.getElementById("fName");
+        const elUrl = document.getElementById("fUrl");
+        const elMan = document.getElementById("fManifest");
+        const elUser = document.getElementById("fUsername");
+        const elPass = document.getElementById("fPassword");
+        const elTok = document.getElementById("fToken");
+        const elHdr = document.getElementById("fApiHeader");
+        const elVal = document.getElementById("fApiVal");
+        if (elName) f.name = elName.value;
+        if (elUrl) f.base_url = elUrl.value;
+        if (elMan) f.manifest_json = elMan.value;
+        if (elUser) f.username = elUser.value;
+        if (elPass) f.password = elPass.value;
+        if (elTok) f.token = elTok.value;
+        if (elHdr) f.apiKeyHeader = elHdr.value;
+        if (elVal) f.apiKeyValue = elVal.value;
+      }
+
+      document.getElementById("fAuthKind").addEventListener("change", (e) => {
+        syncInputs();
+        f.authKind = e.target.value;
+        renderCustomForm();
+      });
+
+      const resetBtn = document.getElementById("resetFormBtn");
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          ui.form = resetFormState();
+          renderCustomForm();
+        });
+      }
+
+      document.getElementById("cancelCustomBtn").addEventListener("click", () => {
+        ui.form = resetFormState();
+        ui.scope = "all";
+        render();
+      });
+
+      const submitForm = (activateAfter) => {
+        syncInputs();
+        let auth = null;
+        if (f.authKind === "none") {
+          auth = "None";
+        } else if (f.authKind === "basic") {
+          if (f.username || f.password || !(f.editingId && f.hasCredentials && f.initialAuthKind === "basic")) {
+            auth = { Basic: { username: f.username, password: f.password } };
+          }
+        } else if (f.authKind === "bearer") {
+          if (f.token || !(f.editingId && f.hasCredentials && f.initialAuthKind === "bearer")) {
+            auth = { Bearer: { token: f.token } };
+          }
+        } else if (f.authKind === "api_key") {
+          if (f.apiKeyValue || !(f.editingId && f.hasCredentials && f.initialAuthKind === "api_key")) {
+            auth = { ApiKey: { header_name: f.apiKeyHeader, value: f.apiKeyValue } };
+          }
+        }
+
+        sendIpc({
+          type: "save_custom_source",
+          id: f.editingId || null,
+          name: f.name,
+          kind: f.kind,
+          base_url: f.base_url,
+          auth,
+          manifest_json: showManifest ? f.manifest_json : null,
+          activate: activateAfter,
+          close_window: activateAfter && ui.closeOnSelect
+        });
+
+        if (activateAfter) {
+          ui.form = resetFormState();
+          ui.scope = "installed";
+        }
+      };
+
+      document.getElementById("customSourceForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        submitForm(true);
+      });
+      document.getElementById("saveOnlyBtn").addEventListener("click", () => submitForm(false));
+    }
+
+    function render() {
+      const allCards = collectCombinedCards();
+
+      const activeTextEl = document.getElementById("activeSourceText");
+      activeTextEl.textContent = activeSourceName();
+      activeTextEl.title = activeSourceName();
+
+      const syncBtn = document.getElementById("syncBtn");
+      const syncBtnText = document.getElementById("syncBtnText");
+      syncBtn.disabled = !!ui.state.is_syncing_catalog;
+      syncBtnText.textContent = ui.state.is_syncing_catalog ? "Syncing..." : "Sync";
+
+      const clearBtn = document.getElementById("clearSearchBtn");
+      clearBtn.classList.toggle("visible", ui.search.length > 0);
+
+      renderSidebar(allCards);
+      renderBanners();
+      renderPrimaryMangaDex();
+
+      if (ui.scope === "custom") {
+        renderCustomForm();
+      } else {
+        const scoped = ui.scope === "installed" ? allCards.filter(c => !!c.installed) : allCards;
+        const filtered = scoped.filter(matchesSearchAndTag);
+        renderConnectorGrid(filtered);
+      }
+    }
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      ui.search = e.target.value;
+      if (ui.scope === "custom") ui.scope = "all";
+      render();
+    });
+
+    document.getElementById("clearSearchBtn").addEventListener("click", () => {
+      ui.search = "";
+      const inp = document.getElementById("searchInput");
+      inp.value = "";
+      inp.focus();
+      render();
+    });
+
+    document.getElementById("clearTagBtn").addEventListener("click", () => {
+      ui.activeTag = null;
+      render();
+    });
+
+    document.getElementById("closeOnSelectChk").addEventListener("change", (e) => {
+      ui.closeOnSelect = !!e.target.checked;
+    });
+
+    document.getElementById("syncBtn").addEventListener("click", () => {
+      const repoUrl = document.getElementById("catalogUrlInput").value.trim();
+      sendIpc({ type: "sync_catalog_repo", repo_url: repoUrl });
+    });
+
+    for (const btn of document.querySelectorAll(".nav-btn")) {
+      btn.addEventListener("click", () => {
+        const nextScope = btn.dataset.scope;
+        if (nextScope !== ui.scope) {
+          ui.activeTag = null;
+        }
+        ui.scope = nextScope;
+        if (ui.scope === "custom" && !ui.form.editingId) {
+          ui.form = resetFormState();
+        }
+        render();
+      });
+    }
+
+    render();
+    sendIpc({ type: "request_refresh" });
+  </script>
+</body>
+</html>

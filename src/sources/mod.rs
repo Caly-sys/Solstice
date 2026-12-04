@@ -1,3 +1,5 @@
+pub mod catalog;
+pub mod html_template;
 pub mod json_manifest;
 pub mod mangadex;
 pub mod opds;
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub use html_template::HtmlTemplateSource;
 pub use json_manifest::JsonManifestSource;
 pub use mangadex::MangaDexProvider;
 pub use opds::OpdsSource;
@@ -507,7 +510,165 @@ pub fn build_source_from_config(
         SourceKind::Suwayomi => Ok(Arc::new(SuwayomiSource::new(config)?)),
         SourceKind::Opds => Ok(Arc::new(OpdsSource::new(config)?)),
         SourceKind::JsonManifest => Ok(Arc::new(JsonManifestSource::new(config)?)),
+        SourceKind::HtmlTemplate => Ok(Arc::new(HtmlTemplateSource::new(config)?)),
     }
+}
+
+/// Validates credentials for control characters and required fields.
+pub fn validate_source_auth(auth: &SourceAuth) -> Result<(), String> {
+    match auth {
+        SourceAuth::None => Ok(()),
+        SourceAuth::Basic { username, password } => {
+            if username.trim().is_empty() {
+                return Err("Username is required for Basic auth".to_string());
+            }
+            if username.chars().any(char::is_control) || password.chars().any(char::is_control) {
+                return Err("Credentials cannot contain control characters".to_string());
+            }
+            Ok(())
+        }
+        SourceAuth::Bearer { token } => {
+            let tok = token.trim();
+            if tok.is_empty() {
+                return Err("Bearer token cannot be empty".to_string());
+            }
+            if tok.chars().any(char::is_control) {
+                return Err("Bearer token contains invalid control characters".to_string());
+            }
+            Ok(())
+        }
+        SourceAuth::ApiKey { header_name, value } => {
+            let hdr = header_name.trim();
+            let val = value.trim();
+            if hdr.is_empty() || val.is_empty() {
+                return Err("Both header name and API key value are required".to_string());
+            }
+            if hdr
+                .chars()
+                .any(|c| c.is_control() || c == ':' || c.is_whitespace())
+            {
+                return Err("Invalid HTTP header name for API key".to_string());
+            }
+            if val.chars().any(char::is_control) {
+                return Err("API key contains invalid control characters".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Generates a URL-safe, unique slug ID that never collides with `"mangadex"`.
+pub fn generate_source_slug(name: &str, existing: &[CustomSourceConfig]) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let base = if trimmed.is_empty() || trimmed == PRIMARY_SOURCE_ID {
+        "custom-source"
+    } else {
+        trimmed
+    };
+
+    let used: std::collections::HashSet<&str> = existing.iter().map(|s| s.id.as_str()).collect();
+    if !used.contains(base) && base != PRIMARY_SOURCE_ID {
+        return base.to_string();
+    }
+    for n in 2..=1000 {
+        let candidate = format!("{base}-{n}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1001);
+    format!("{base}-{ts}")
+}
+
+/// Validates and builds a normalized `CustomSourceConfig` shared across GUI forms and IPC.
+#[allow(clippy::too_many_arguments)]
+pub fn build_validated_custom_config(
+    explicit_id: Option<&str>,
+    name: &str,
+    kind: SourceKind,
+    base_url: &str,
+    auth: Option<SourceAuth>,
+    manifest_json: Option<&str>,
+    editing_existing: Option<&CustomSourceConfig>,
+    existing_sources: &[CustomSourceConfig],
+) -> Result<CustomSourceConfig, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Source name is required".to_string());
+    }
+    if kind == SourceKind::MangaDex {
+        return Err("MangaDex is already configured as the built-in primary source".to_string());
+    }
+
+    let normalized_url = validate_source_url(base_url).map_err(|e| e.to_string())?;
+    let resolved_auth = match auth {
+        Some(a) => a,
+        None => editing_existing
+            .map(|ex| ex.auth.clone())
+            .unwrap_or(SourceAuth::None),
+    };
+    validate_source_auth(&resolved_auth)?;
+
+    let validated_manifest = match kind {
+        SourceKind::JsonManifest => {
+            let trimmed = manifest_json
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "JSON manifest definition is required".to_string())?;
+            let _ = json_manifest::parse_and_validate_manifest(trimmed)
+                .map_err(|e| e.to_string())?;
+            Some(trimmed.to_string())
+        }
+        SourceKind::HtmlTemplate => {
+            let trimmed = manifest_json
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(r#"{"preset":"WordPressMadara"}"#);
+            let _ = html_template::parse_html_template_config(Some(trimmed))
+                .map_err(|e| e.to_string())?;
+            Some(trimmed.to_string())
+        }
+        SourceKind::Suwayomi | SourceKind::Opds | SourceKind::MangaDex => None,
+    };
+
+    let target_id = if let Some(ex) = editing_existing {
+        ex.id.clone()
+    } else if let Some(raw_id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_id.eq_ignore_ascii_case(PRIMARY_SOURCE_ID) {
+            return Err("Custom source ID cannot overwrite 'mangadex'".to_string());
+        }
+        raw_id.to_string()
+    } else {
+        generate_source_slug(trimmed_name, existing_sources)
+    };
+
+    if target_id == PRIMARY_SOURCE_ID {
+        return Err("Custom source ID cannot overwrite 'mangadex'".to_string());
+    }
+
+    Ok(CustomSourceConfig {
+        id: target_id,
+        name: trimmed_name.to_string(),
+        kind,
+        base_url: normalized_url,
+        auth: resolved_auth,
+        manifest_json: validated_manifest,
+        enabled: editing_existing.map(|e| e.enabled).unwrap_or(true),
+    })
 }
 
 /// Thread-safe registry holding active `MangaSource` implementations with MangaDex pinned primary.

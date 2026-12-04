@@ -169,6 +169,14 @@ impl DetailView {
     }
 
     fn render_hero(&self) -> Element<'_, DetailMessage> {
+        let source_label = if self.detail.item.source.is_empty()
+            || self.detail.item.source.eq_ignore_ascii_case("mangadex")
+        {
+            "MangaDex"
+        } else {
+            self.detail.item.source.as_str()
+        };
+
         let cover_view: Element<'_, DetailMessage> = if let Some(ref path) = self.cached_cover {
             ClippedImage::new(iced::widget::image::Handle::from_path(path))
                 .content_fit(ContentFit::Cover)
@@ -180,7 +188,7 @@ impl DetailView {
                 column![
                     icons::icon_globe(40.0),
                     Space::with_height(Length::Fixed(8.0)),
-                    text("MangaDex").size(12).color(theme::TEXT_MUTED),
+                    text(source_label).size(12).color(theme::TEXT_MUTED),
                 ]
                 .align_x(Alignment::Center),
             )
@@ -220,7 +228,7 @@ impl DetailView {
         .style(theme::badge_violet_container);
 
         let source_badge = container(
-            text("MangaDex")
+            text(source_label)
                 .size(11)
                 .color(theme::TEXT_SECONDARY),
         )

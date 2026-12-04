@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
 use iced::{Alignment, Background, Border, Color, Element, Length, Task};
 
-use crate::sources::{json_manifest, validate_source_url, PRIMARY_SOURCE_ID};
+use crate::sources::build_validated_custom_config;
 use crate::types::{CustomSourceConfig, ReadingDirection, SourceAuth, SourceKind};
 use crate::ui::icons;
 use crate::ui::theme;
@@ -32,6 +32,10 @@ pub const DEFAULT_JSON_MANIFEST_TEMPLATE: &str = r#"{
     "title_path": "title",
     "cover_path": "cover"
   }
+}"#;
+
+pub const DEFAULT_HTML_TEMPLATE: &str = r#"{
+  "preset": "WordPressMadara"
 }"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,134 +178,37 @@ impl SourceFormState {
         &self,
         existing_sources: &[CustomSourceConfig],
     ) -> Result<CustomSourceConfig, String> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err("Source name is required".to_string());
-        }
-        if self.kind == SourceKind::MangaDex {
-            return Err("MangaDex is already configured as the built-in primary source".to_string());
-        }
-
-        let normalized_url =
-            validate_source_url(&self.base_url).map_err(|e| e.to_string())?;
-
         let auth = match self.auth_kind {
             SourceAuthKind::None => SourceAuth::None,
-            SourceAuthKind::Basic => {
-                if self.username.trim().is_empty() {
-                    return Err("Username is required for Basic auth".to_string());
-                }
-                if self.username.chars().any(char::is_control)
-                    || self.password.chars().any(char::is_control)
-                {
-                    return Err("Credentials cannot contain control characters".to_string());
-                }
-                SourceAuth::Basic {
-                    username: self.username.trim().to_string(),
-                    password: self.password.clone(),
-                }
-            }
-            SourceAuthKind::Bearer => {
-                let tok = self.token.trim();
-                if tok.is_empty() {
-                    return Err("Bearer token cannot be empty".to_string());
-                }
-                if tok.chars().any(char::is_control) {
-                    return Err("Bearer token contains invalid control characters".to_string());
-                }
-                SourceAuth::Bearer {
-                    token: tok.to_string(),
-                }
-            }
-            SourceAuthKind::ApiKey => {
-                let header = self.api_key_header.trim();
-                let val = self.api_key_value.trim();
-                if header.is_empty() || val.is_empty() {
-                    return Err("Both header name and API key value are required".to_string());
-                }
-                if header.chars().any(|c| c.is_control() || c == ':' || c.is_whitespace()) {
-                    return Err("Invalid HTTP header name for API key".to_string());
-                }
-                if val.chars().any(char::is_control) {
-                    return Err("API key contains invalid control characters".to_string());
-                }
-                SourceAuth::ApiKey {
-                    header_name: header.to_string(),
-                    value: val.to_string(),
-                }
-            }
+            SourceAuthKind::Basic => SourceAuth::Basic {
+                username: self.username.trim().to_string(),
+                password: self.password.clone(),
+            },
+            SourceAuthKind::Bearer => SourceAuth::Bearer {
+                token: self.token.trim().to_string(),
+            },
+            SourceAuthKind::ApiKey => SourceAuth::ApiKey {
+                header_name: self.api_key_header.trim().to_string(),
+                value: self.api_key_value.trim().to_string(),
+            },
         };
 
-        let manifest_json = if self.kind == SourceKind::JsonManifest {
-            let trimmed = self.manifest_json.trim();
-            if trimmed.is_empty() {
-                return Err("JSON manifest definition is required".to_string());
-            }
-            let _ = json_manifest::parse_and_validate_manifest(trimmed)
-                .map_err(|e| e.to_string())?;
-            Some(trimmed.to_string())
-        } else {
-            None
-        };
-
-        let id = if let Some(ref existing) = self.editing_id {
-            existing.clone()
-        } else {
-            generate_source_slug(name, existing_sources)
-        };
-
-        let enabled = self
+        let editing_existing = self
             .editing_id
-            .as_ref()
-            .and_then(|eid| existing_sources.iter().find(|s| &s.id == eid).map(|s| s.enabled))
-            .unwrap_or(true);
+            .as_deref()
+            .and_then(|eid| existing_sources.iter().find(|s| s.id == eid));
 
-        Ok(CustomSourceConfig {
-            id,
-            name: name.to_string(),
-            kind: self.kind,
-            base_url: normalized_url,
-            auth,
-            manifest_json,
-            enabled,
-        })
+        build_validated_custom_config(
+            self.editing_id.as_deref(),
+            &self.name,
+            self.kind,
+            &self.base_url,
+            Some(auth),
+            Some(&self.manifest_json),
+            editing_existing,
+            existing_sources,
+        )
     }
-}
-
-fn generate_source_slug(name: &str, existing: &[CustomSourceConfig]) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-    }
-    let base = slug.trim_matches('-');
-    let base = if base.is_empty() || base == PRIMARY_SOURCE_ID {
-        "custom-source"
-    } else {
-        base
-    };
-
-    let used: HashSet<&str> = existing.iter().map(|s| s.id.as_str()).collect();
-    if !used.contains(base) && base != PRIMARY_SOURCE_ID {
-        return base.to_string();
-    }
-    for n in 2..=1000 {
-        let candidate = format!("{base}-{n}");
-        if !used.contains(candidate.as_str()) {
-            return candidate;
-        }
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(1001);
-    format!("{base}-{ts}")
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +222,7 @@ pub enum SettingsMessage {
     SetInvertArrowKeys(bool),
 
     // Custom Sources management
+    OpenSourcesWindow,
     OpenAddSourceForm,
     EditCustomSource(String),
     CancelSourceForm,
@@ -429,6 +337,7 @@ impl SettingsView {
                 });
                 Task::none()
             }
+            SettingsMessage::OpenSourcesWindow => Task::none(),
             SettingsMessage::OpenAddSourceForm => {
                 self.source_form = SourceFormState::open_new();
                 Task::none()
@@ -448,9 +357,15 @@ impl SettingsView {
                 self.source_form.validation_error = None;
                 self.source_form.test_result = None;
                 if kind == SourceKind::JsonManifest
-                    && self.source_form.manifest_json.trim().is_empty()
+                    && (self.source_form.manifest_json.trim().is_empty()
+                        || self.source_form.manifest_json.trim() == DEFAULT_HTML_TEMPLATE.trim())
                 {
                     self.source_form.manifest_json = DEFAULT_JSON_MANIFEST_TEMPLATE.to_string();
+                } else if kind == SourceKind::HtmlTemplate
+                    && (self.source_form.manifest_json.trim().is_empty()
+                        || self.source_form.manifest_json.trim() == DEFAULT_JSON_MANIFEST_TEMPLATE.trim())
+                {
+                    self.source_form.manifest_json = DEFAULT_HTML_TEMPLATE.to_string();
                 }
                 Task::none()
             }
@@ -975,17 +890,36 @@ impl SettingsView {
         // Add Custom Source trigger or Inline Add/Edit Form
         if !self.source_form.is_open {
             col = col.push(
-                button(
-                    row![
-                        container(icons::icon_plus_colored(13.0, Color::WHITE)),
-                        text("Add Custom Source").size(12).color(Color::WHITE),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .style(theme::primary_button)
-                .padding([7, 14])
-                .on_press(SettingsMessage::OpenAddSourceForm),
+                row![
+                    button(
+                        row![
+                            container(icons::icon_globe_colored(13.0, Color::WHITE)),
+                            text("Open Sources Catalog Window")
+                                .size(12)
+                                .color(Color::WHITE),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(theme::primary_button)
+                    .padding([7, 14])
+                    .on_press(SettingsMessage::OpenSourcesWindow),
+                    button(
+                        row![
+                            container(icons::icon_plus_colored(13.0, theme::ACCENT_LAVENDER)),
+                            text("Add Custom Source")
+                                .size(12)
+                                .color(theme::TEXT_PRIMARY),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(theme::celestial_button)
+                    .padding([7, 14])
+                    .on_press(SettingsMessage::OpenAddSourceForm),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             );
         } else {
             col = col.push(self.render_source_form());
@@ -1009,6 +943,7 @@ impl SettingsView {
             SourceKind::Suwayomi,
             SourceKind::Opds,
             SourceKind::JsonManifest,
+            SourceKind::HtmlTemplate,
         ] {
             let active = f.kind == k;
             kind_row = kind_row.push(
@@ -1156,13 +1091,24 @@ impl SettingsView {
             }
         }
 
-        if f.kind == SourceKind::JsonManifest {
+        if matches!(f.kind, SourceKind::JsonManifest | SourceKind::HtmlTemplate) {
+            let (label, ph) = if f.kind == SourceKind::HtmlTemplate {
+                (
+                    "HTML Template Config JSON (preset: WordPressMadara | WordPressMangaStream | CustomCss)",
+                    r#"{"preset":"WordPressMadara"}"#,
+                )
+            } else {
+                (
+                    "JSON Manifest (name, base_url, endpoints, selectors)",
+                    "Paste JSON manifest",
+                )
+            };
             form_col = form_col.push(
                 column![
-                    text("JSON Manifest (name, base_url, endpoints, selectors)")
+                    text(label)
                         .size(11)
                         .color(theme::TEXT_MUTED),
-                    text_input("Paste JSON manifest", &f.manifest_json)
+                    text_input(ph, &f.manifest_json)
                         .on_input(SettingsMessage::SetFormManifestJson)
                         .style(theme::celestial_input)
                         .width(Length::Fill)
@@ -1321,6 +1267,7 @@ fn render_card<'a, Message: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::json_manifest;
 
     #[test]
     fn test_settings_view_update() {

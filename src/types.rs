@@ -308,10 +308,16 @@ pub type RemoteManga = MangaItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceKind {
+    #[serde(alias = "mangadex")]
     MangaDex,
+    #[serde(alias = "suwayomi")]
     Suwayomi,
+    #[serde(alias = "opds")]
     Opds,
+    #[serde(alias = "json_manifest", alias = "json")]
     JsonManifest,
+    #[serde(alias = "html_template", alias = "html")]
+    HtmlTemplate,
 }
 
 impl SourceKind {
@@ -321,6 +327,7 @@ impl SourceKind {
             SourceKind::Suwayomi => "suwayomi",
             SourceKind::Opds => "opds",
             SourceKind::JsonManifest => "json_manifest",
+            SourceKind::HtmlTemplate => "html_template",
         }
     }
 
@@ -329,6 +336,7 @@ impl SourceKind {
             "suwayomi" => SourceKind::Suwayomi,
             "opds" => SourceKind::Opds,
             "json_manifest" | "json" => SourceKind::JsonManifest,
+            "html_template" | "html" => SourceKind::HtmlTemplate,
             _ => SourceKind::MangaDex,
         }
     }
@@ -339,8 +347,119 @@ impl SourceKind {
             SourceKind::Suwayomi => "Suwayomi",
             SourceKind::Opds => "OPDS",
             SourceKind::JsonManifest => "JSON",
+            SourceKind::HtmlTemplate => "HTML",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HtmlSitePreset {
+    #[default]
+    #[serde(alias = "madara", alias = "wordpress_madara")]
+    WordPressMadara,
+    #[serde(alias = "themesia", alias = "mangastream", alias = "wordpress_mangastream")]
+    WordPressMangaStream,
+    #[serde(alias = "custom", alias = "custom_css")]
+    CustomCss,
+}
+
+impl HtmlSitePreset {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            HtmlSitePreset::WordPressMadara => "Madara",
+            HtmlSitePreset::WordPressMangaStream => "Themesia",
+            HtmlSitePreset::CustomCss => "Custom CSS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HtmlTemplateConfig {
+    #[serde(default)]
+    pub preset: HtmlSitePreset,
+    #[serde(default)]
+    pub catalog_path: Option<String>,
+    #[serde(default)]
+    pub search_path: Option<String>,
+    #[serde(default)]
+    pub card_selector: Option<String>,
+    #[serde(default)]
+    pub title_selector: Option<String>,
+    #[serde(default)]
+    pub link_selector: Option<String>,
+    #[serde(default)]
+    pub cover_selector: Option<String>,
+    #[serde(default)]
+    pub description_selector: Option<String>,
+    #[serde(default)]
+    pub status_selector: Option<String>,
+    #[serde(default)]
+    pub author_selector: Option<String>,
+    #[serde(default)]
+    pub chapter_selector: Option<String>,
+    #[serde(default)]
+    pub chapter_title_selector: Option<String>,
+    #[serde(default)]
+    pub page_selector: Option<String>,
+    #[serde(default)]
+    pub page_attr: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub use_ajax_chapters: Option<bool>,
+}
+
+fn deserialize_optional_string_or_json<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        }
+        Some(other) => serde_json::to_string(&other)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub kind: SourceKind,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_or_json")]
+    pub manifest_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceCatalogIndex {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub sources: Vec<CatalogEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

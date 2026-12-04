@@ -1,6 +1,6 @@
 [package]
 name = "solstice"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "A lightweight, pure-Rust desktop reader for manga, comics, and light novels"
 
@@ -35,6 +35,11 @@ roxmltree = "0.20"
 base64 = "0.22"
 unrar-ng = "0.7"
 hayro = "0.9"
+scraper = "0.29"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.38"
+wry = "0.58"
 
 [build-dependencies]
 winresource = "0.1"

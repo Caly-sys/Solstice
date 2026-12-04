@@ -10,3 +10,4 @@ pub mod detail;
 pub mod downloads;
 pub mod favorites;
 pub mod settings;
+pub mod sources_window;

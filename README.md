@@ -5,7 +5,7 @@
 # Solstice
 
 **Read, download, and organize manga and comics on your desktop.**<br>
-Written in Rust with Iced. No WebView.
+Written in Rust with Iced, plus an embedded WebView2 Sources Library.
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![Iced](https://img.shields.io/badge/GUI-Iced%200.13-blue?style=flat-square)](https://github.com/iced-rs/iced)
@@ -21,14 +21,15 @@ Written in Rust with Iced. No WebView.
 </div>
 
 > [!NOTE]
-> Solstice v0.4.1 — pure-Rust desktop reader with multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/CBR/PDF/EPUB support, a one-click Read / Resume button, Long-Strip mode, persistent download queue, and progress-safe library indexing.
+> Solstice v0.5.0 — pure-Rust desktop reader featuring a pop-out HakuNeko-style **Sources Library** window, pure-Rust HTML site templates (Madara, Themesia, Custom CSS), multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/CBR/PDF/EPUB support, a one-click Read / Resume button, Long-Strip mode, and persistent download queue.
 
 ## Features
 
 ### Online & Multi-Source
 
 - Browse discovery shelves (Continue Reading, Most Follows, Most Popular, Latest Updates, Manhwa Spotlight, Top Rated) or search [MangaDex](https://mangadex.org)
-- Add, test, enable/disable, and switch between custom sources (**Suwayomi-Server**, **OPDS 1.2 / 2.0**, and **JSON Manifests**) in **Settings**, with MangaDex pinned as the primary source
+- Pop-out **Sources Library** window with searchable, tag-filtered bundled connectors, remote catalog JSON sync, inline connection testing, and custom connector editing
+- Add, test, enable/disable, and switch between **HTML Site Templates** (WordPress Madara, Themesia/MangaStream, and Custom CSS), **Suwayomi-Server**, **OPDS 1.2 / 2.0**, and **JSON Manifests**, with MangaDex pinned as the primary source
 - Read chapters without saving pages to disk
 - Download one or many chapters as `.cbz`
 - Pause, resume, and cancel downloads
@@ -61,7 +62,7 @@ You need:
 
 - A recent stable Rust toolchain from [rustup](https://rustup.rs)
 - A C compiler, used to build the bundled SQLite
-- On **Windows** (the main target), the Microsoft C++ Build Tools
+- On **Windows** (the main target), the Microsoft C++ Build Tools (WebView2 runtime is included on Windows 10/11 for the pop-out Sources window)
 - On **Linux**, an XDG desktop portal for file dialogs
 
 Then build and run:
@@ -132,12 +133,15 @@ cargo test
 ```text
 src/
 ├── main.rs       # App state, message routing, shortcuts
-├── ui/           # Iced views and components
-├── sources/      # MangaSource trait, registry, MangaDex, Suwayomi, OPDS, JSON manifest
+├── ui/           # Iced views and pop-out WebView2 Sources window controller
+├── sources/      # MangaSource trait, registry, MangaDex, HTML templates, catalog, Suwayomi, OPDS, JSON manifest
 ├── formats/      # Local archive and remote chapter readers
 ├── pipeline/     # Page loading and caching
 ├── downloader/   # Download queue and CBZ packaging
 └── db/           # SQLite storage
+assets/
+├── source_catalog.json       # Bundled connector directory
+└── sources_window/index.html # Embedded Sources Library UI
 ```
 
 <details>

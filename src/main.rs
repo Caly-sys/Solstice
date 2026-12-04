@@ -23,10 +23,13 @@ use formats::BookContainer;
 use pipeline::PagePipeline;
 use sources::mangadex::MangaDexProvider;
 use sources::{
-    build_source_from_config, cover_cache_path, download_cover_for_source, MangaSource,
-    SourceRegistry, PRIMARY_SOURCE_ID,
+    build_source_from_config, build_validated_custom_config, cover_cache_path,
+    download_cover_for_source, validate_source_url, MangaSource, SourceRegistry, PRIMARY_SOURCE_ID,
 };
-use types::{BookFormat, BookMetadata, MangaDetail, MangaItem, NavTab, PageData, ReadingDirection, SpreadMode};
+use types::{
+    BookFormat, BookMetadata, MangaDetail, MangaItem, NavTab, PageData, ReadingDirection,
+    SourceCatalogIndex, SpreadMode,
+};
 use ui::browse::{BrowseCategory, BrowseMessage, BrowseView};
 use ui::components::manga_card::CardMessage;
 use ui::detail::{DetailMessage, DetailView};
@@ -37,6 +40,10 @@ use ui::library::{Library, LibraryMessage};
 use ui::manga::{MangaMessage, MangaReader};
 use ui::settings::{SettingsMessage, SettingsView};
 use ui::shell::{view_shell, ShellMessage, ShellModal, ShellState};
+use ui::sources_window::{
+    InstalledSourceDto, SourceTestResultDto, SourcesWindowController, SourcesWindowEvent,
+    SourcesWindowStateDto,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct ReaderViewPrefs {
@@ -234,7 +241,20 @@ pub struct SolsticeApp {
     view: AppView,
     fullscreen: bool,
     active_window_id: Option<window::Id>,
+    cache_dir: PathBuf,
     covers_dir: PathBuf,
+    sources_window: SourcesWindowController,
+    sources_window_rx: Option<
+        Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<SourcesWindowEvent>>>,
+    >,
+    catalog_index: SourceCatalogIndex,
+    catalog_repo_url: String,
+    is_syncing_catalog: bool,
+    catalog_sync_status: Option<String>,
+    catalog_sync_error: Option<String>,
+    source_test_results: HashMap<String, SourceTestResultDto>,
+    sources_status_banner: Option<String>,
+    sources_error_banner: Option<String>,
     preferred_language: String,
     reading_direction: ReadingDirection,
     concurrent_downloads: usize,
@@ -356,6 +376,8 @@ pub enum AppMessage {
         source_id: Option<String>,
         result: Result<String, String>,
     },
+    SourcesWindow(SourcesWindowEvent),
+    CatalogSyncFinished(Result<SourceCatalogIndex, String>),
     MangaDetailLoaded {
         generation: u64,
         origin: RootOrigin,
@@ -407,6 +429,10 @@ impl std::fmt::Debug for AppMessage {
             Self::MangaDetailLoaded { .. } => write!(f, "MangaDetailLoaded"),
             Self::SourceTestFinished { source_id, .. } => {
                 write!(f, "SourceTestFinished({:?})", source_id)
+            }
+            Self::SourcesWindow(ev) => write!(f, "SourcesWindow({:?})", ev),
+            Self::CatalogSyncFinished(res) => {
+                write!(f, "CatalogSyncFinished(ok={})", res.is_ok())
             }
             Self::CoverCached { manga_id, .. } => write!(f, "CoverCached({})", manga_id),
             Self::CoverCacheSkipped(id) => write!(f, "CoverCacheSkipped({})", id),
@@ -465,6 +491,20 @@ impl SolsticeApp {
         });
 
         let covers_dir = db.covers_dir().to_path_buf();
+        let cache_dir = covers_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("./cache"));
+        let catalog_index = sources::catalog::load_effective_catalog(Some(&cache_dir));
+        let catalog_repo_url = db
+            .get_setting("catalog_repo_url")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut sources_window = SourcesWindowController::new(cache_dir.join("webview2"));
+        let sources_window_rx = sources_window
+            .take_event_receiver()
+            .map(|rx| Arc::new(tokio::sync::Mutex::new(rx)));
         let default_download_dir = if let Some(proj_dirs) = directories::ProjectDirs::from("com", "solstice", "solstice") {
             proj_dirs.data_dir().join("downloads")
         } else {
@@ -601,7 +641,18 @@ impl SolsticeApp {
             view: AppView::Browse(placeholder_browse),
             fullscreen: false,
             active_window_id: None,
+            cache_dir,
             covers_dir,
+            sources_window,
+            sources_window_rx,
+            catalog_index,
+            catalog_repo_url,
+            is_syncing_catalog: false,
+            catalog_sync_status: None,
+            catalog_sync_error: None,
+            source_test_results: HashMap::new(),
+            sources_status_banner: None,
+            sources_error_banner: None,
             preferred_language,
             reading_direction,
             concurrent_downloads,
@@ -630,6 +681,7 @@ impl SolsticeApp {
         };
 
         app.view = AppView::Browse(app.build_browse_view(false));
+        app.push_sources_window_state();
 
         let init_task = window::get_latest().map(AppMessage::WindowIdReceived);
         let initial_browse_task = app.load_active_browse_content();
@@ -644,13 +696,29 @@ impl SolsticeApp {
             event::listen_with(filter_app_events)
         };
 
+        let mut subs = vec![events];
+
+        if let Some(ref rx_arc) = self.sources_window_rx {
+            let rx_clone = rx_arc.clone();
+            let ipc_sub = Subscription::run_with_id(
+                "solstice-sources-ipc",
+                iced::futures::stream::unfold(rx_clone, |rx| async move {
+                    let mut guard = rx.lock().await;
+                    let ev = guard.recv().await?;
+                    drop(guard);
+                    Some((AppMessage::SourcesWindow(ev), rx))
+                }),
+            );
+            subs.push(ipc_sub);
+        }
+
         if self.shell_state.downloads_count > 0 || matches!(self.view, AppView::Downloads(_)) {
             let timer =
                 iced::time::every(std::time::Duration::from_millis(500)).map(|_| AppMessage::Tick);
-            Subscription::batch([events, timer])
-        } else {
-            events
+            subs.push(timer);
         }
+
+        Subscription::batch(subs)
     }
 
     pub fn update(&mut self, message: AppMessage) -> Task<AppMessage> {
@@ -727,6 +795,12 @@ impl SolsticeApp {
                     );
                     let _ = library.update(LibraryMessage::CursorMoved(local_pos));
                 }
+                Task::none()
+            }
+            AppMessage::Event(Event::Window(
+                window::Event::CloseRequested | window::Event::Closed,
+            )) => {
+                self.sources_window.shutdown();
                 Task::none()
             }
             AppMessage::Event(_) => Task::none(),
@@ -1147,12 +1221,49 @@ impl SolsticeApp {
 
             // Source connection test completed
             AppMessage::SourceTestFinished { source_id, result } => {
+                if let Some(ref sid) = source_id {
+                    self.source_test_results.insert(
+                        sid.clone(),
+                        SourceTestResultDto {
+                            is_testing: false,
+                            ok: Some(result.is_ok()),
+                            message: match &result {
+                                Ok(msg) => msg.clone(),
+                                Err(err) => err.clone(),
+                            },
+                        },
+                    );
+                    self.push_sources_window_state();
+                }
                 if let AppView::Settings(ref mut settings) = self.view {
                     let _ = settings.update(SettingsMessage::SourceTestCompleted {
                         source_id,
                         result,
                     });
                 }
+                Task::none()
+            }
+
+            // Native WebView2 Sources Window IPC event
+            AppMessage::SourcesWindow(ev) => self.handle_sources_window_event(ev),
+
+            // Remote catalog sync completed
+            AppMessage::CatalogSyncFinished(result) => {
+                self.is_syncing_catalog = false;
+                match result {
+                    Ok(index) => {
+                        let count = index.sources.len();
+                        self.catalog_index = index;
+                        self.catalog_sync_error = None;
+                        self.catalog_sync_status =
+                            Some(format!("Synced {} catalog connector(s).", count));
+                    }
+                    Err(err) => {
+                        self.catalog_sync_status = None;
+                        self.catalog_sync_error = Some(err);
+                    }
+                }
+                self.push_sources_window_state();
                 Task::none()
             }
 
@@ -1602,6 +1713,7 @@ impl SolsticeApp {
                 }
             }
             ShellMessage::CloseWindow => {
+                self.sources_window.shutdown();
                 if let Some(id) = self.active_window_id {
                     window::close(id)
                 } else {
@@ -2502,10 +2614,14 @@ impl SolsticeApp {
                 self.discovery_generation = self.discovery_generation.wrapping_add(1);
                 self.catalog_generation = self.catalog_generation.wrapping_add(1);
                 self.view = AppView::Browse(self.build_browse_view(false));
+                self.push_sources_window_state();
                 self.load_active_browse_content()
             }
             BrowseMessage::OpenManageSources => {
-                self.handle_shell_message(ShellMessage::TabSelected(NavTab::Settings))
+                if let AppView::Browse(ref mut browse) = self.view {
+                    browse.source_dropdown_open = false;
+                }
+                self.open_sources_window_or_fallback()
             }
             BrowseMessage::SelectOriginFilter(origin) => {
                 let catalog_filter = if let AppView::Browse(ref mut browse) = self.view {
@@ -3217,6 +3333,7 @@ impl SolsticeApp {
                 }
                 Task::none()
             }
+            SettingsMessage::OpenSourcesWindow => self.open_sources_window_or_fallback(),
             SettingsMessage::TestFormSource => {
                 let built = if let AppView::Settings(ref mut view) = self.view {
                     let res = view.source_form.build_config(&view.custom_sources);
@@ -3284,6 +3401,7 @@ impl SolsticeApp {
                         if let AppView::Settings(ref mut view) = self.view {
                             view.custom_sources = self.db.list_custom_sources().unwrap_or_default();
                         }
+                        self.push_sources_window_state();
                     }
                 }
                 Task::none()
@@ -3304,6 +3422,7 @@ impl SolsticeApp {
                             .db
                             .set_setting("active_source_id", &self.active_source_id);
                     }
+                    self.push_sources_window_state();
                 }
                 Task::none()
             }
@@ -3317,6 +3436,7 @@ impl SolsticeApp {
                         Some(format!("Failed to delete custom source: {e}"));
                 } else {
                     self.cached_source_browse.remove(&src_id);
+                    self.source_test_results.remove(&src_id);
                     self.reload_sources_from_db();
                     if self.active_source_id == src_id {
                         self.active_source_id = PRIMARY_SOURCE_ID.to_string();
@@ -3324,6 +3444,7 @@ impl SolsticeApp {
                             .db
                             .set_setting("active_source_id", &self.active_source_id);
                     }
+                    self.push_sources_window_state();
                 }
                 Task::none()
             }
@@ -3343,6 +3464,347 @@ impl SolsticeApp {
             let errs = reg.reload_custom_sources(&custom_sources);
             if !errs.is_empty() {
                 self.shell_state.error_banner = Some(errs.join(" | "));
+            }
+        }
+    }
+
+    fn build_sources_window_state(&self) -> SourcesWindowStateDto {
+        let installed_sources = self
+            .db
+            .list_custom_sources()
+            .unwrap_or_default()
+            .iter()
+            .map(InstalledSourceDto::from_config)
+            .collect();
+
+        SourcesWindowStateDto {
+            active_source_id: self.active_source_id.clone(),
+            installed_sources,
+            catalog: self.catalog_index.clone(),
+            catalog_repo_url: self.catalog_repo_url.clone(),
+            is_syncing_catalog: self.is_syncing_catalog,
+            sync_status: self.catalog_sync_status.clone(),
+            sync_error: self.catalog_sync_error.clone(),
+            test_results: self.source_test_results.clone(),
+            status_banner: self.sources_status_banner.clone(),
+            error_banner: self.sources_error_banner.clone(),
+        }
+    }
+
+    fn push_sources_window_state(&mut self) {
+        let dto = self.build_sources_window_state();
+        self.sources_window.push_state(dto);
+    }
+
+    fn sync_active_views_after_source_change(&mut self) {
+        let summaries = self.available_source_summaries();
+        if let AppView::Browse(ref mut browse) = self.view {
+            browse.available_sources = summaries;
+            browse.active_source_id = self.active_source_id.clone();
+        } else if let AppView::Settings(ref mut view) = self.view {
+            view.custom_sources = self.db.list_custom_sources().unwrap_or_default();
+        }
+    }
+
+    fn open_sources_window_or_fallback(&mut self) -> Task<AppMessage> {
+        self.push_sources_window_state();
+        if let Err(err) = self.sources_window.open_or_focus() {
+            self.shell_state.error_banner = Some(format!(
+                "Pop-out WebView2 Sources window unavailable ({err}) — opened built-in Sources settings."
+            ));
+            return self.handle_shell_message(ShellMessage::TabSelected(NavTab::Settings));
+        }
+        Task::none()
+    }
+
+    fn activate_browse_source(
+        &mut self,
+        source_id: String,
+        close_window: bool,
+    ) -> Task<AppMessage> {
+        if let Err(err) = self.resolve_source(&source_id) {
+            self.sources_error_banner = Some(err);
+            self.push_sources_window_state();
+            return Task::none();
+        }
+
+        self.active_source_id = source_id.clone();
+        let _ = self.db.set_setting("active_source_id", &source_id);
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+
+        if close_window {
+            self.sources_window.hide();
+        }
+
+        self.shell_state.current_tab = NavTab::Browse;
+        self.view = AppView::Browse(self.build_browse_view(false));
+        self.push_sources_window_state();
+        self.load_active_browse_content()
+    }
+
+    fn handle_sources_window_event(&mut self, ev: SourcesWindowEvent) -> Task<AppMessage> {
+        match ev {
+            SourcesWindowEvent::RequestRefresh => {
+                self.push_sources_window_state();
+                Task::none()
+            }
+            SourcesWindowEvent::SelectSource {
+                source_id,
+                close_window,
+            } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+                self.activate_browse_source(source_id, close_window)
+            }
+            SourcesWindowEvent::InstallCatalogSource { entry_id } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+
+                let Some(entry) = self
+                    .catalog_index
+                    .sources
+                    .iter()
+                    .find(|e| e.id == entry_id)
+                    .cloned()
+                else {
+                    self.sources_error_banner =
+                        Some(format!("Catalog connector '{entry_id}' was not found."));
+                    self.push_sources_window_state();
+                    return Task::none();
+                };
+
+                let existing = self.db.list_custom_sources().unwrap_or_default();
+                let cfg = match sources::catalog::entry_to_custom_config(&entry, &existing) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        self.sources_error_banner = Some(e.to_string());
+                        self.push_sources_window_state();
+                        return Task::none();
+                    }
+                };
+
+                if let Err(e) = self.db.upsert_custom_source(&cfg) {
+                    self.sources_error_banner = Some(format!("Failed to save connector: {e}"));
+                } else {
+                    self.cached_source_browse.remove(&cfg.id);
+                    self.reload_sources_from_db();
+                    self.sync_active_views_after_source_change();
+                    self.sources_status_banner =
+                        Some(format!("Added '{}' to your installed sources.", cfg.name));
+                }
+                self.push_sources_window_state();
+                Task::none()
+            }
+            SourcesWindowEvent::ToggleSourceEnabled { source_id, enabled } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+                if source_id == PRIMARY_SOURCE_ID {
+                    self.sources_error_banner =
+                        Some("MangaDex is the primary built-in source and remains enabled.".to_string());
+                    self.push_sources_window_state();
+                    return Task::none();
+                }
+
+                if let Err(e) = self.db.set_custom_source_enabled(&source_id, enabled) {
+                    self.sources_error_banner = Some(format!("Failed to update source: {e}"));
+                    self.push_sources_window_state();
+                    return Task::none();
+                }
+
+                self.reload_sources_from_db();
+                let mut reset_task = Task::none();
+                if !enabled && self.active_source_id == source_id {
+                    reset_task = self.activate_browse_source(PRIMARY_SOURCE_ID.to_string(), false);
+                } else {
+                    self.sync_active_views_after_source_change();
+                    self.push_sources_window_state();
+                }
+                reset_task
+            }
+            SourcesWindowEvent::DeleteSource { source_id } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+                if source_id == PRIMARY_SOURCE_ID {
+                    self.sources_error_banner =
+                        Some("MangaDex cannot be removed.".to_string());
+                    self.push_sources_window_state();
+                    return Task::none();
+                }
+
+                if let Err(e) = self.db.delete_custom_source(&source_id) {
+                    self.sources_error_banner = Some(format!("Failed to delete source: {e}"));
+                    self.push_sources_window_state();
+                    return Task::none();
+                }
+
+                self.cached_source_browse.remove(&source_id);
+                self.source_test_results.remove(&source_id);
+                self.reload_sources_from_db();
+
+                let mut reset_task = Task::none();
+                if self.active_source_id == source_id {
+                    self.sources_status_banner = Some(format!(
+                        "Removed '{source_id}' and switched back to MangaDex."
+                    ));
+                    reset_task = self.activate_browse_source(PRIMARY_SOURCE_ID.to_string(), false);
+                } else {
+                    self.sources_status_banner = Some(format!("Removed '{source_id}'."));
+                    self.sync_active_views_after_source_change();
+                    self.push_sources_window_state();
+                }
+                reset_task
+            }
+            SourcesWindowEvent::TestSource {
+                source_id_or_entry_id,
+                is_catalog,
+            } => {
+                let target_id = source_id_or_entry_id;
+                let existing = self.db.list_custom_sources().unwrap_or_default();
+                let cfg_res = if !is_catalog {
+                    existing
+                        .iter()
+                        .find(|s| s.id == target_id)
+                        .cloned()
+                        .ok_or_else(|| "Custom source not found in database".to_string())
+                } else if let Some(saved) = existing.iter().find(|s| s.id == target_id) {
+                    Ok(saved.clone())
+                } else if let Some(entry) = self
+                    .catalog_index
+                    .sources
+                    .iter()
+                    .find(|e| e.id == target_id)
+                {
+                    sources::catalog::entry_to_custom_config(entry, &existing)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(format!("Catalog connector '{target_id}' was not found"))
+                };
+
+                match cfg_res {
+                    Ok(cfg) => {
+                        self.source_test_results.insert(
+                            target_id.clone(),
+                            SourceTestResultDto {
+                                is_testing: true,
+                                ok: None,
+                                message: "Testing connection...".to_string(),
+                            },
+                        );
+                        self.push_sources_window_state();
+
+                        let id_for_msg = target_id;
+                        Task::perform(
+                            async move {
+                                let src =
+                                    build_source_from_config(&cfg).map_err(|e| e.to_string())?;
+                                src.test_connection().await.map_err(|e| e.to_string())
+                            },
+                            move |result| AppMessage::SourceTestFinished {
+                                source_id: Some(id_for_msg.clone()),
+                                result,
+                            },
+                        )
+                    }
+                    Err(err) => {
+                        self.source_test_results.insert(
+                            target_id,
+                            SourceTestResultDto {
+                                is_testing: false,
+                                ok: Some(false),
+                                message: err,
+                            },
+                        );
+                        self.push_sources_window_state();
+                        Task::none()
+                    }
+                }
+            }
+            SourcesWindowEvent::SaveCustomSource {
+                id,
+                name,
+                kind,
+                base_url,
+                auth,
+                manifest_json,
+                activate,
+                close_window,
+            } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+
+                let existing = self.db.list_custom_sources().unwrap_or_default();
+                let editing_existing = id
+                    .as_deref()
+                    .and_then(|eid| existing.iter().find(|s| s.id == eid));
+
+                match build_validated_custom_config(
+                    id.as_deref(),
+                    &name,
+                    kind,
+                    &base_url,
+                    auth,
+                    manifest_json.as_deref(),
+                    editing_existing,
+                    &existing,
+                ) {
+                    Ok(cfg) => {
+                        if let Err(e) = self.db.upsert_custom_source(&cfg) {
+                            self.sources_error_banner =
+                                Some(format!("Failed to save custom source: {e}"));
+                            self.push_sources_window_state();
+                            Task::none()
+                        } else {
+                            let saved_id = cfg.id.clone();
+                            self.cached_source_browse.remove(&saved_id);
+                            self.reload_sources_from_db();
+                            if activate {
+                                self.activate_browse_source(saved_id, close_window)
+                            } else {
+                                self.sync_active_views_after_source_change();
+                                self.sources_status_banner =
+                                    Some(format!("Saved connector '{}'.", cfg.name));
+                                self.push_sources_window_state();
+                                Task::none()
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.sources_error_banner = Some(err);
+                        self.push_sources_window_state();
+                        Task::none()
+                    }
+                }
+            }
+            SourcesWindowEvent::SyncCatalogRepo { repo_url } => {
+                self.sources_error_banner = None;
+                self.sources_status_banner = None;
+
+                let validated = match validate_source_url(&repo_url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        self.catalog_sync_error = Some(e.to_string());
+                        self.push_sources_window_state();
+                        return Task::none();
+                    }
+                };
+
+                self.catalog_repo_url = validated.clone();
+                let _ = self.db.set_setting("catalog_repo_url", &validated);
+                self.is_syncing_catalog = true;
+                self.catalog_sync_error = None;
+                self.catalog_sync_status = None;
+                self.push_sources_window_state();
+
+                let cache_dir = self.cache_dir.clone();
+                Task::perform(
+                    async move {
+                        sources::catalog::sync_catalog_repo(&validated, &cache_dir)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    AppMessage::CatalogSyncFinished,
+                )
             }
         }
     }
@@ -4765,7 +5227,9 @@ fn filter_app_events(
                 None
             }
         }
-        Event::Window(window::Event::Resized(_)) => Some(AppMessage::Event(event)),
+        Event::Window(
+            window::Event::Resized(_) | window::Event::CloseRequested | window::Event::Closed,
+        ) => Some(AppMessage::Event(event)),
         _ => None,
     }
 }
@@ -4783,7 +5247,9 @@ fn filter_library_events(
                 None
             }
         }
-        Event::Window(window::Event::Resized(_))
+        Event::Window(
+            window::Event::Resized(_) | window::Event::CloseRequested | window::Event::Closed,
+        )
         | Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => Some(AppMessage::Event(event)),
         _ => None,
     }
@@ -5054,5 +5520,36 @@ mod tests {
         nav.enter_reader_direct(RootOrigin::Browse);
         let ret = nav.exit_reader(false);
         assert!(matches!(ret, ReturnTarget::Root(RootOrigin::Browse)));
+    }
+
+    #[test]
+    fn test_source_registry_reload_after_catalog_install_and_delete() {
+        let catalog = sources::catalog::bundled_catalog();
+        let entry = catalog
+            .sources
+            .iter()
+            .find(|e| e.kind == types::SourceKind::HtmlTemplate)
+            .expect("bundled catalog should include an HTML template entry");
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let existing = db.list_custom_sources().unwrap_or_default();
+        let cfg = sources::catalog::entry_to_custom_config(entry, &existing)
+            .expect("valid catalog config");
+        let installed_id = cfg.id.clone();
+
+        db.upsert_custom_source(&cfg).expect("persist installed source");
+
+        let mut registry = SourceRegistry::new();
+        let saved = db.list_custom_sources().expect("list custom sources");
+        let warnings = registry.reload_custom_sources(&saved);
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert!(registry.get(&installed_id).is_some());
+        assert_eq!(registry.default_source_id(), PRIMARY_SOURCE_ID);
+
+        db.delete_custom_source(&installed_id).expect("delete source");
+        let after_delete = db.list_custom_sources().expect("list after delete");
+        registry.reload_custom_sources(&after_delete);
+        assert!(registry.get(&installed_id).is_none());
+        assert_eq!(registry.list_sources(), vec![PRIMARY_SOURCE_ID.to_string()]);
     }
 }

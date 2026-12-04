@@ -1,0 +1,363 @@
+{
+  "version": 2,
+  "name": "Solstice Verified Connector Library",
+  "updated_at": "2026-12-04",
+  "sources": [
+    {
+      "id": "suwayomi-local",
+      "name": "Suwayomi Server (Local)",
+      "base_url": "http://127.0.0.1:4567",
+      "kind": "suwayomi",
+      "tags": ["multi-lingual", "api", "manga", "webtoon"],
+      "language": "Multi-Lingual",
+      "description": "Connect to a local or self-hosted Suwayomi-Server (Tachidesk) instance to unlock Tachiyomi/Mihon extensions.",
+      "icon_url": null,
+      "manifest_json": null
+    },
+    {
+      "id": "komga-opds",
+      "name": "Komga OPDS Catalog",
+      "base_url": "https://demo.komga.org/opds/v1.2/catalog",
+      "kind": "opds",
+      "tags": ["multi-lingual", "opds", "manga", "webtoon"],
+      "language": "Multi-Lingual",
+      "description": "Browse self-hosted Komga, Kavita, or Calibre-web OPDS 1.2 / 2.0 comic and manga libraries (configure Basic Auth to sign in).",
+      "icon_url": null,
+      "manifest_json": null
+    },
+    {
+      "id": "mangapill",
+      "name": "MangaPill",
+      "base_url": "https://mangapill.com",
+      "kind": "html_template",
+      "tags": ["english", "manga", "hakuneko"],
+      "language": "English",
+      "description": "Fast English manga directory and search with high-speed CDN chapters via pure-Rust HTML extraction.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/mangas/new?page={page}",
+        "search_path": "/search?q={query}&page={page}",
+        "card_selector": "div.grid > div",
+        "link_selector": "a[href^='/manga/']",
+        "title_selector": "div.grid div.font-black, div.leading-tight, h1.font-bold",
+        "cover_selector": "img",
+        "description_selector": "p.text-sm",
+        "chapter_selector": "#chapters a",
+        "page_selector": "chapter-page img, picture img, img.js-page",
+        "referer": "https://mangapill.com/"
+      }
+    },
+    {
+      "id": "webtoon-en",
+      "name": "WEBTOON (English)",
+      "base_url": "https://www.webtoons.com",
+      "kind": "html_template",
+      "tags": ["english", "webtoon", "hakuneko"],
+      "language": "English",
+      "description": "Official English LINE WEBTOON originals and canvas catalog, search, and full-strip episode reader.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/en/genres",
+        "search_path": "/en/search?keyword={query}",
+        "card_selector": "ul.webtoon_list li, .card_lst li",
+        "link_selector": "a",
+        "title_selector": "strong.title, h1.subj, h3.subj",
+        "cover_selector": ".image_wrap img, .detail_header .thmb img",
+        "description_selector": "p.summary",
+        "author_selector": ".author_area, .author",
+        "chapter_selector": "#_listUl li._episodeItem a",
+        "chapter_title_selector": "span.subj",
+        "page_selector": "#_imageList img._images",
+        "page_attr": "data-url",
+        "referer": "https://www.webtoons.com/"
+      }
+    },
+    {
+      "id": "webtoon-id",
+      "name": "WEBTOON (Indonesian)",
+      "base_url": "https://www.webtoons.com",
+      "kind": "html_template",
+      "tags": ["indonesian", "webtoon", "hakuneko"],
+      "language": "Indonesian",
+      "description": "Official Indonesian LINE WEBTOON catalog, search, and vertical-scroll episode viewer.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/id/genres",
+        "search_path": "/id/search?keyword={query}",
+        "card_selector": "ul.webtoon_list li, .card_lst li",
+        "link_selector": "a",
+        "title_selector": "strong.title, h1.subj, h3.subj",
+        "cover_selector": ".image_wrap img, .detail_header .thmb img",
+        "description_selector": "p.summary",
+        "author_selector": ".author_area, .author",
+        "chapter_selector": "#_listUl li._episodeItem a",
+        "chapter_title_selector": "span.subj",
+        "page_selector": "#_imageList img._images",
+        "page_attr": "data-url",
+        "referer": "https://www.webtoons.com/"
+      }
+    },
+    {
+      "id": "webtoon-es",
+      "name": "WEBTOON (Spanish)",
+      "base_url": "https://www.webtoons.com",
+      "kind": "html_template",
+      "tags": ["spanish", "webtoon", "hakuneko"],
+      "language": "Spanish",
+      "description": "Official Spanish LINE WEBTOON catalog, search, and episode reader.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/es/genres",
+        "search_path": "/es/search?keyword={query}",
+        "card_selector": "ul.webtoon_list li, .card_lst li",
+        "link_selector": "a",
+        "title_selector": "strong.title, h1.subj, h3.subj",
+        "cover_selector": ".image_wrap img, .detail_header .thmb img",
+        "description_selector": "p.summary",
+        "author_selector": ".author_area, .author",
+        "chapter_selector": "#_listUl li._episodeItem a",
+        "chapter_title_selector": "span.subj",
+        "page_selector": "#_imageList img._images",
+        "page_attr": "data-url",
+        "referer": "https://www.webtoons.com/"
+      }
+    },
+    {
+      "id": "webtoon-fr",
+      "name": "WEBTOON (French)",
+      "base_url": "https://www.webtoons.com",
+      "kind": "html_template",
+      "tags": ["french", "webtoon", "hakuneko"],
+      "language": "French",
+      "description": "Official French LINE WEBTOON catalog, search, and episode reader.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/fr/genres",
+        "search_path": "/fr/search?keyword={query}",
+        "card_selector": "ul.webtoon_list li, .card_lst li",
+        "link_selector": "a",
+        "title_selector": "strong.title, h1.subj, h3.subj",
+        "cover_selector": ".image_wrap img, .detail_header .thmb img",
+        "description_selector": "p.summary",
+        "author_selector": ".author_area, .author",
+        "chapter_selector": "#_listUl li._episodeItem a",
+        "chapter_title_selector": "span.subj",
+        "page_selector": "#_imageList img._images",
+        "page_attr": "data-url",
+        "referer": "https://www.webtoons.com/"
+      }
+    },
+    {
+      "id": "webtoon-th",
+      "name": "WEBTOON (Thai)",
+      "base_url": "https://www.webtoons.com",
+      "kind": "html_template",
+      "tags": ["thai", "webtoon", "hakuneko"],
+      "language": "Thai",
+      "description": "Official Thai LINE WEBTOON catalog, search, and episode reader.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/th/genres",
+        "search_path": "/th/search?keyword={query}",
+        "card_selector": "ul.webtoon_list li, .card_lst li",
+        "link_selector": "a",
+        "title_selector": "strong.title, h1.subj, h3.subj",
+        "cover_selector": ".image_wrap img, .detail_header .thmb img",
+        "description_selector": "p.summary",
+        "author_selector": ".author_area, .author",
+        "chapter_selector": "#_listUl li._episodeItem a",
+        "chapter_title_selector": "span.subj",
+        "page_selector": "#_imageList img._images",
+        "page_attr": "data-url",
+        "referer": "https://www.webtoons.com/"
+      }
+    },
+    {
+      "id": "yawarakaspirits",
+      "name": "Yawaraka Spirits (やわらかスピリッツ)",
+      "base_url": "https://yawaspi.com",
+      "kind": "html_template",
+      "tags": ["japanese", "manga", "hakuneko"],
+      "language": "Japanese",
+      "description": "Official Shogakukan Yawaraka Spirits free Japanese web manga catalog and unscrambled vertical chapter reader.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "CustomCss",
+        "catalog_path": "/series",
+        "card_selector": "article.work section.work__inner ul li",
+        "link_selector": "a",
+        "title_selector": "dl dt strong, h1",
+        "cover_selector": "img",
+        "chapter_selector": "section.page__read div.page__read__inner ul.inner__content li a",
+        "chapter_title_selector": "dl dt",
+        "page_selector": "div.page__detail__inner div.page__detail__vertical div.vertical__inner ul li img",
+        "referer": "https://yawaspi.com/"
+      }
+    },
+    {
+      "id": "mangaread-org",
+      "name": "MangaRead",
+      "base_url": "https://www.mangaread.org",
+      "kind": "html_template",
+      "tags": ["english", "manga", "webtoon", "madara", "hakuneko"],
+      "language": "English",
+      "description": "HakuNeko WordPress Madara English manga and manhwa library with full chapter lists and reader pages.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMadara",
+        "use_ajax_chapters": true
+      }
+    },
+    {
+      "id": "rokaricomics",
+      "name": "Rokari Comics",
+      "base_url": "https://rokaricomics.com",
+      "kind": "html_template",
+      "tags": ["english", "webtoon", "themesia", "hakuneko"],
+      "language": "English",
+      "description": "HakuNeko WordPress Themesia English webtoon and manhwa connector with ts_reader extraction.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMangaStream"
+      }
+    },
+    {
+      "id": "nyraxmanga",
+      "name": "Nyrax Manga",
+      "base_url": "https://nyraxmanga.com",
+      "kind": "html_template",
+      "tags": ["english", "webtoon", "themesia", "scanlation", "hakuneko"],
+      "language": "English",
+      "description": "HakuNeko Themesia English romance-fantasy manhwa and webtoon scanlation site.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMangaStream"
+      }
+    },
+    {
+      "id": "tritiniascans",
+      "name": "Tritinia Scans",
+      "base_url": "https://tritinia.org",
+      "kind": "html_template",
+      "tags": ["english", "manga", "webtoon", "madara", "scanlation", "hakuneko"],
+      "language": "English",
+      "description": "HakuNeko WordPress Madara English manga and webtoon scanlation connector with AJAX chapter loading.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMadara",
+        "use_ajax_chapters": true
+      }
+    },
+    {
+      "id": "3asq-online",
+      "name": "3asq (مانجا العاشق)",
+      "base_url": "https://3asq.online",
+      "kind": "html_template",
+      "tags": ["arabic", "manga", "madara", "hakuneko"],
+      "language": "Arabic",
+      "description": "HakuNeko WordPress Madara Arabic manga library with AJAX chapters and high-res pages.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMadara",
+        "use_ajax_chapters": true
+      }
+    },
+    {
+      "id": "ruyamanga",
+      "name": "RuyaManga",
+      "base_url": "https://www.ruyamanga2.com",
+      "kind": "html_template",
+      "tags": ["turkish", "manga", "webtoon", "madara", "hakuneko"],
+      "language": "Turkish",
+      "description": "HakuNeko WordPress Madara Turkish manga and webtoon catalog.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMadara",
+        "use_ajax_chapters": true
+      }
+    },
+    {
+      "id": "toomtam-manga",
+      "name": "ToomTam Manga",
+      "base_url": "https://toomtam-manga.com",
+      "kind": "html_template",
+      "tags": ["thai", "manga", "themesia", "hakuneko"],
+      "language": "Thai",
+      "description": "HakuNeko Themesia Thai manga and manhwa connector.",
+      "icon_url": null,
+      "manifest_json": {
+        "preset": "WordPressMangaStream"
+      }
+    },
+    {
+      "id": "phoenixscans-it",
+      "name": "Phoenix Scans (PizzaReader)",
+      "base_url": "https://phoenixscans.com",
+      "kind": "json_manifest",
+      "tags": ["italian", "manga", "api", "scanlation", "hakuneko"],
+      "language": "Italian",
+      "description": "HakuNeko PizzaReader JSON API connector for Italian scanlations with instant search and pagination.",
+      "icon_url": null,
+      "manifest_json": {
+        "name": "Phoenix Scans",
+        "base_url": "https://phoenixscans.com",
+        "endpoints": {
+          "popular": "/api/comics",
+          "chapters": "/api/comics/{id}",
+          "pages": "/api{chapter_id}"
+        },
+        "selectors": {
+          "items_path": "comics",
+          "id_path": "slug",
+          "title_path": "title",
+          "cover_path": "thumbnail",
+          "description_path": "description",
+          "status_path": "status",
+          "chapter_items_path": "comic.chapters",
+          "chapter_id_path": "url",
+          "chapter_number_path": "chapter",
+          "chapter_title_path": "full_title",
+          "pages_path": "chapter.pages"
+        }
+      }
+    },
+    {
+      "id": "gtothegreatsite-it",
+      "name": "GTO The Great Site (PizzaReader)",
+      "base_url": "https://reader.gtothegreatsite.net",
+      "kind": "json_manifest",
+      "tags": ["italian", "manga", "api", "scanlation", "hakuneko"],
+      "language": "Italian",
+      "description": "HakuNeko PizzaReader JSON API connector for classic Italian manga scanlations.",
+      "icon_url": null,
+      "manifest_json": {
+        "name": "GTO The Great Site",
+        "base_url": "https://reader.gtothegreatsite.net",
+        "endpoints": {
+          "popular": "/api/comics",
+          "chapters": "/api/comics/{id}",
+          "pages": "/api{chapter_id}"
+        },
+        "selectors": {
+          "items_path": "comics",
+          "id_path": "slug",
+          "title_path": "title",
+          "cover_path": "thumbnail",
+          "description_path": "description",
+          "status_path": "status",
+          "chapter_items_path": "comic.chapters",
+          "chapter_id_path": "url",
+          "chapter_number_path": "chapter",
+          "chapter_title_path": "full_title",
+          "pages_path": "chapter.pages"
+        }
+      }
+    }
+  ]
+}
