@@ -162,6 +162,7 @@ Downloads are saved as `downloads/<Series Title>/Ch. <number>.cbz`.
 - [MangaDex](https://mangadex.org) and its scanlation groups, for the content and public API
 - [Iced](https://github.com/iced-rs/iced), [Tokio](https://tokio.rs), [rusqlite](https://github.com/rusqlite/rusqlite), and [image-rs](https://github.com/image-rs/image)
 - [Lucide](https://lucide.dev) icons
+-[Antigravit]. Really helped me in the making of this, u prob have figured it out by now, so yes "VibeCoded"
 
 Solstice is an independent project and is not affiliated with MangaDex.
 
