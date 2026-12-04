@@ -21,7 +21,7 @@ Written in Rust with Iced, plus an embedded WebView2 Sources Library.
 </div>
 
 > [!NOTE]
-> Solstice v0.5.0 — pure-Rust desktop reader featuring a pop-out HakuNeko-style **Sources Library** window, pure-Rust HTML site templates (Madara, Themesia, Custom CSS), multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests), local CBZ/CBR/PDF/EPUB support, a one-click Read / Resume button, Long-Strip mode, and persistent download queue.
+> Solstice v0.5.0 — pure-Rust desktop reader featuring a pop-out HakuNeko-style **Sources Library** window, pure-Rust HTML site templates (Madara, Themesia, Custom CSS), multi-source streaming (MangaDex, Suwayomi, OPDS, JSON manifests). This is Still in early development There might be bugs here and there.
 
 ## Features
 
